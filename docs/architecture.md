@@ -49,7 +49,6 @@ flowchart LR
   GEM["Vertex AI / Gemini"]
   BREVO["Brevo SMTP"]
   GHA["GitHub Analyser\nCloud Run"]
-  SHEETS["Google Sheets + Drive"]
   TASKS["Cloud Tasks\nevaluation-jobs"]
   PHONE["Firebase Phone Auth"]
 
@@ -61,7 +60,6 @@ flowchart LR
   CR --> GEM
   CR --> BREVO
   CR --> GHA
-  CR --> SHEETS
   CR --> TASKS
   CR --> PHONE
   TASKS -->|"POST /internal/jobs/…"| CR
@@ -205,7 +203,7 @@ flowchart TB
   AS --> ST
 ```
 
-`HackathonExportService` and `GoogleSheetsExportService` are constructed per request from the same container (not stored as container fields).
+`HackathonExportService` is constructed per request from the same container (not stored as a container field). `GET /submissions/admin/hackathons/{id}/export/csv` downloads every submission in that hackathon as one UTF-8 CSV.
 
 ### SubmissionService mixins
 
@@ -479,7 +477,6 @@ GitHub AI currently runs as an in-process background task on the evaluate-github
 | GitHub analyser | Repo score | `GITHUB_AI_EVALUATION_URL` |
 | Brevo SMTP | OTP + leaderboard email | `EMAIL_PROVIDER=smtp`, `SMTP_*` |
 | Cloud Tasks | Durable video jobs | `CLOUD_TASKS_*`, `INTERNAL_JOB_SECRET` |
-| Google Sheets / Drive | Admin submission export | `GOOGLE_SHEETS_EXPORT_FOLDER_ID`; share folder with `FIREBASE_CLIENT_EMAIL` |
 
 ---
 

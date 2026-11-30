@@ -747,9 +747,6 @@ class HackathonService:
         enriched.setdefault("max_submissions", 1)
         enriched["max_submissions"] = normalize_max_submissions(enriched.get("max_submissions"))
         enriched["visibility"] = normalize_visibility(enriched)
-        enriched.setdefault("export_spreadsheet_id", None)
-        enriched.setdefault("export_spreadsheet_url", None)
-        enriched.setdefault("export_spreadsheet_synced_at", None)
         enriched["timeline"] = self._enrich_timeline_rounds(
             enriched,
             enriched.get("timeline") or [],

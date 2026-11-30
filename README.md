@@ -274,7 +274,7 @@ Leaderboard rank uses `final_score` on submissions whose `review_status` is `app
 | `GET` | `/submissions/admin/all` | admin | Every submission |
 | `GET` | `/submissions/admin/hackathons/{id}` | admin | Queue. `page` switches the body to `{ items, total, page, page_size, round_summary }` |
 | `POST` | `/submissions/admin/hackathons/{id}/assign-equally` | admin | Split unassigned work across evaluators |
-| `POST` | `/submissions/admin/hackathons/{id}/export/google-sheet` | admin | Sync a spreadsheet |
+| `GET` | `/submissions/admin/hackathons/{id}/export/csv` | admin | Download every submission as CSV |
 
 Admin list filters: `page`, `page_size` (default 10, max 100), `round_index`, `status` (`uploaded`, `processing`, `completed`, `failed`), `review_status` (`none`, `pending_review`, `changes_requested`, `approved`), `q` (team name, theme name, or submission id).
 
@@ -375,8 +375,6 @@ Required before startup:
 | `OTP_PEPPER` | `FIREBASE_PROJECT_ID` | Hash pepper for email OTPs |
 | `OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` | Per inbox |
 | `OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` | Shared campus NAT. `0` disables the IP cap |
-
-Google Sheets export needs a Drive folder shared with `FIREBASE_CLIENT_EMAIL` as Editor, then `GOOGLE_SHEETS_EXPORT_FOLDER_ID`.
 
 Brevo (production email): `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the SMTP key), and `SMTP_FROM` set to a verified sender. `SMTP_FROM_NAME` defaults to `Challazo`.
 

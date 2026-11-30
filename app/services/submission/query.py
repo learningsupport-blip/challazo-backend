@@ -352,11 +352,6 @@ class QueryMixin:
                 completed = completed_counts.get(enriched["id"], 0)
                 summaries[-1]["completed_count"] = completed
                 summaries[-1]["pending_count"] = count - completed
-            if not evaluator_id:
-                summaries[-1]["export_spreadsheet_url"] = enriched.get("export_spreadsheet_url")
-                summaries[-1]["export_spreadsheet_synced_at"] = enriched.get(
-                    "export_spreadsheet_synced_at"
-                )
         return summaries
 
     def list_student_submissions(self, student_id: str) -> list[dict[str, Any]]:

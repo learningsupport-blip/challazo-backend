@@ -1,12 +1,14 @@
 """
-Export hackathon submission data to Excel for admins.
+Export hackathon submission data for admins.
 
-One worksheet per timeline round. All submissions are included (with or without
-video). Team rounds include full roster; solo rounds show the submitter only.
+The workbook keeps one worksheet per timeline round. The CSV flattens every
+round into one file and adds the scorecard columns. All submissions are
+included (with or without video, evaluated or not).
 """
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import re
@@ -20,11 +22,12 @@ from openpyxl.utils import get_column_letter
 from app.exceptions import NotFoundError
 from app.services.firebase import FirebaseService
 from app.services.hackathon_service import HackathonService
+from app.services.metric_scoring_service import MetricScoringService
 from app.services.submission.base import SubmissionServiceBase
 from app.services.team_service import TEAMS
 from app.services.user_service import UserService
-from app.utils.hackathon_round import resolve_team_bounds, round_title
-from app.utils.time import now_ist_iso
+from app.utils.hackathon_round import requirement_id_on_round, resolve_team_bounds, round_title
+from app.utils.time import now_ist, now_ist_iso
 
 
 EXPORT_COLUMNS: tuple[str, ...] = (
@@ -86,6 +89,19 @@ EXPORT_COLUMNS: tuple[str, ...] = (
 )
 
 _SHEET_BAD_CHARS = re.compile(r"[\[\]:*?/\\]")
+_CSV_FORMULA_PREFIXES = "=+-@"
+_SCORE_TAIL_COLUMNS = (
+    "Scorecard Total",
+    "Scorecard Max",
+    "AI Scores Overridden",
+    "AI Verdict",
+    "AI Strengths",
+    "AI Improvements",
+    "GitHub AI Status",
+    "GitHub AI Score",
+    "GitHub AI Summary",
+    "Evaluation Rationale (JSON)",
+)
 
 
 @dataclass(frozen=True)
@@ -108,10 +124,14 @@ class HackathonExportService:
         firebase: FirebaseService | None = None,
         hackathon_service: HackathonService | None = None,
         user_service: UserService | None = None,
+        metric_scoring_service: MetricScoringService | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.hackathon_service = hackathon_service or HackathonService(firebase=self.firebase)
         self.user_service = user_service or UserService(firebase=self.firebase)
+        self.metric_scoring_service = metric_scoring_service or MetricScoringService(
+            firebase=self.firebase
+        )
         self.submissions_collection = SubmissionServiceBase.collection
 
     def build_export_workbook(self, hackathon_id: str) -> tuple[bytes, str]:
@@ -139,6 +159,46 @@ class HackathonExportService:
         safe_name = self._safe_filename_part(hackathon.get("name") or "hackathon")
         filename = f"{safe_name}_submissions_{now_ist_iso()[:10]}.xlsx"
         return buffer.getvalue(), filename
+
+    def build_export_csv(self, hackathon_id: str) -> tuple[bytes, str]:
+        """Every submission in the hackathon as one UTF-8 CSV, plus the filename.
+
+        Round sheets are flattened into a single table. Score columns are the
+        union of each round's metric-scoring config, then any extra metric that
+        already appears on a submission. A metric that does not apply to a row
+        is left blank.
+        """
+        dataset = self.build_export_dataset(hackathon_id)
+        hackathon = dataset.hackathon
+        submissions = self._submissions_for_hackathon(hackathon_id)
+        ordered = self._ordered_submissions(hackathon, submissions)
+        metrics = self._export_metrics(hackathon, [item[0] for item in ordered])
+        metric_headers = self._metric_column_headers(metrics)
+        headers = [
+            *EXPORT_COLUMNS,
+            _SCORE_TAIL_COLUMNS[0],
+            _SCORE_TAIL_COLUMNS[1],
+            *[header for triple in metric_headers for header in triple[1:]],
+            *_SCORE_TAIL_COLUMNS[2:],
+        ]
+
+        buffer = io.StringIO()
+        buffer.write("\ufeff")
+        writer = csv.writer(buffer)
+        writer.writerow(headers)
+        for submission, round_index in ordered:
+            base = self._build_row(submission, hackathon, round_index)
+            analysis = self._analysis(submission)
+            writer.writerow(
+                [
+                    *[self._csv_cell(value) for value in base],
+                    *self._score_cells(submission, analysis, metrics, round_index),
+                ]
+            )
+
+        slug = self._hackathon_slug(str(hackathon.get("name") or ""))
+        filename = f"submissions-{slug}-{now_ist():%Y%m%d-%H%M}.csv"
+        return buffer.getvalue().encode("utf-8"), filename
 
     def build_export_dataset(self, hackathon_id: str) -> HackathonExportDataset:
         hackathon = self.hackathon_service.get_hackathon(hackathon_id.strip())
@@ -342,6 +402,303 @@ class HackathonExportService:
             submission.get("created_at") or "",
             submission.get("updated_at") or "",
         ]
+
+    def _ordered_submissions(
+        self,
+        hackathon: dict[str, Any],
+        submissions: list[dict[str, Any]],
+    ) -> list[tuple[dict[str, Any], int]]:
+        """Round order, oldest first inside a round. Rows outside the timeline stay."""
+        timeline = hackathon.get("timeline") or []
+        by_round: dict[int, list[dict[str, Any]]] = {}
+        for submission in submissions:
+            round_index = int(submission.get("round_index") or 0)
+            by_round.setdefault(round_index, []).append(submission)
+
+        def by_created(item: dict[str, Any]) -> str:
+            return str(item.get("created_at") or "")
+
+        if not timeline:
+            return [
+                (submission, int(submission.get("round_index") or 0))
+                for submission in sorted(submissions, key=by_created)
+            ]
+
+        ordered: list[tuple[dict[str, Any], int]] = []
+        seen: set[int] = set()
+        for index, _round in enumerate(timeline):
+            for submission in sorted(by_round.get(index, []), key=by_created):
+                ordered.append((submission, index))
+                seen.add(id(submission))
+        for submission in sorted(submissions, key=by_created):
+            if id(submission) not in seen:
+                ordered.append((submission, int(submission.get("round_index") or 0)))
+        return ordered
+
+    def _export_metrics(
+        self,
+        hackathon: dict[str, Any],
+        submissions: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Union of scorecard metrics, definition order first.
+
+        ``_round_indexes`` lists the rounds whose requirement defines the metric.
+        A metric seen only on a submission has an empty set and is filled only
+        on rows that actually store that score.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+
+        def add(metric: dict[str, Any], round_index: int | None) -> None:
+            key = str(metric.get("field_key") or "").strip()
+            if not key:
+                return
+            if key not in found:
+                found[key] = {**metric, "_round_indexes": set()}
+                order.append(key)
+            if round_index is not None:
+                found[key]["_round_indexes"].add(round_index)
+
+        for index, round_ in enumerate(hackathon.get("timeline") or []):
+            requirement_id = requirement_id_on_round(round_)
+            if not requirement_id:
+                continue
+            scoring = self.metric_scoring_service.get_scoring_for_requirement(requirement_id)
+            for metric in (scoring or {}).get("metrics") or []:
+                if isinstance(metric, dict):
+                    add(metric, index)
+        for submission in submissions:
+            scorecard = (
+                submission.get("scorecard") if isinstance(submission.get("scorecard"), dict) else {}
+            )
+            for metric in scorecard.get("metrics") or []:
+                if isinstance(metric, dict):
+                    add(metric, None)
+            for metric in submission.get("field_scores") or []:
+                if isinstance(metric, dict):
+                    add(metric, None)
+        return [found[key] for key in order]
+
+    @staticmethod
+    def _metric_column_headers(metrics: list[dict[str, Any]]) -> list[tuple[str, str, str, str]]:
+        used: dict[str, str] = {}
+        headers: list[tuple[str, str, str, str]] = []
+        for metric in metrics:
+            key = str(metric.get("field_key") or "").strip()
+            label = str(metric.get("field_label") or key).strip() or key
+            if label in used and used[label] != key:
+                label = f"{label} ({key})"
+            used[label] = key
+            headers.append((key, f"{label} Score", f"{label} Max", f"{label} Source"))
+        return headers
+
+    def _score_cells(
+        self,
+        submission: dict[str, Any],
+        analysis: dict[str, Any] | None,
+        metrics: list[dict[str, Any]],
+        round_index: int,
+    ) -> list[str]:
+        scorecard = submission.get("scorecard")
+        if not isinstance(scorecard, dict):
+            scorecard = (analysis or {}).get("scorecard") if isinstance(analysis, dict) else None
+        if not isinstance(scorecard, dict):
+            scorecard = {}
+        field_scores = submission.get("field_scores")
+        if not isinstance(field_scores, list):
+            field_scores = (
+                (analysis or {}).get("field_scores") if isinstance(analysis, dict) else None
+            )
+        if not isinstance(field_scores, list):
+            field_scores = []
+
+        by_key = self._scores_by_key(scorecard, field_scores)
+        cells = [
+            self._csv_cell(
+                self._number_text(scorecard.get("computed_total", scorecard.get("total")))
+            ),
+            self._csv_cell(self._number_text(scorecard.get("max_total"))),
+        ]
+        for metric in metrics:
+            key = str(metric.get("field_key") or "").strip()
+            item = by_key.get(key) or {}
+            defined_rounds = metric.get("_round_indexes") or set()
+            applies = round_index in defined_rounds or key in by_key
+            if not applies:
+                cells.extend(["", "", ""])
+                continue
+            cells.extend(
+                [
+                    self._csv_cell(self._number_text(item.get("score"))),
+                    self._csv_cell(
+                        self._number_text(item.get("max_score", metric.get("max_score")))
+                    ),
+                    self._csv_cell(self._score_source(item)),
+                ]
+            )
+        verdict, strengths, improvements = self._ai_narrative(analysis)
+        github = submission.get("github_ai_result")
+        if not isinstance(github, dict):
+            github = {}
+        overridden = ""
+        if "override_ai_scores" in submission:
+            overridden = self._yes_no(submission.get("override_ai_scores"))
+        cells.extend(
+            [
+                self._csv_cell(overridden),
+                self._csv_cell(verdict),
+                self._csv_cell(strengths),
+                self._csv_cell(improvements),
+                self._csv_cell(submission.get("github_ai_status") or ""),
+                self._csv_cell(self._number_text(github.get("score"))),
+                self._csv_cell(github.get("summary") or github.get("rationale") or ""),
+                self._csv_cell(self._rationale_json(scorecard, field_scores)),
+            ]
+        )
+        return cells
+
+    def _analysis(self, submission: dict[str, Any]) -> dict[str, Any] | None:
+        analysis_id = str(submission.get("analysis_id") or "").strip()
+        if not analysis_id:
+            return None
+        document = self.firebase.get_document(
+            SubmissionServiceBase.analysis_collection, analysis_id
+        )
+        return document if isinstance(document, dict) else None
+
+    @staticmethod
+    def _scores_by_key(
+        scorecard: dict[str, Any],
+        field_scores: list[Any],
+    ) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for item in field_scores:
+            if isinstance(item, dict) and item.get("field_key"):
+                found[str(item["field_key"])] = item
+        for item in scorecard.get("metrics") or []:
+            if isinstance(item, dict) and item.get("field_key"):
+                found[str(item["field_key"])] = item
+        return found
+
+    @staticmethod
+    def _score_source(item: dict[str, Any]) -> str:
+        if item.get("score") is None and not item:
+            return ""
+        raw = str(item.get("source") or "").strip().lower()
+        if raw in {"ai", "manual", "evaluator_override"}:
+            return raw
+        if raw == "evaluator":
+            return "manual"
+        if item.get("score") is None:
+            return ""
+        if item.get("scoring_mode") == "manual":
+            return "manual"
+        return "ai"
+
+    @staticmethod
+    def _rationale_json(scorecard: dict[str, Any], field_scores: list[Any]) -> str:
+        rationales: dict[str, str] = {}
+        for item in field_scores:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("field_key") or "").strip()
+            text = str(item.get("rationale") or "").strip()
+            if key and text:
+                rationales[key] = text
+        for item in scorecard.get("metrics") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("field_key") or "").strip()
+            text = str(item.get("rationale") or "").strip()
+            if key and text:
+                rationales[key] = text
+        if not rationales:
+            return ""
+        return json.dumps(rationales, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _ai_narrative(analysis: dict[str, Any] | None) -> tuple[str, str, str]:
+        if not isinstance(analysis, dict):
+            return "", "", ""
+        verdict = HackathonExportService._first_text(
+            analysis, "verdict", "overall_summary", "summary"
+        )
+        strengths = HackathonExportService._joined_text(analysis.get("strengths"))
+        improvements = HackathonExportService._joined_text(analysis.get("improvements"))
+        report = str(analysis.get("report") or "")
+        if not verdict:
+            verdict = HackathonExportService._markdown_section(report, "Video Summary")
+        if not verdict:
+            verdict = HackathonExportService._markdown_section(report, "Overall Assessment")
+        if not improvements:
+            improvements = HackathonExportService._markdown_section(
+                report, "Discrepancies & Issues"
+            )
+        return verdict, strengths, improvements
+
+    @staticmethod
+    def _first_text(document: dict[str, Any], *keys: str) -> str:
+        for key in keys:
+            text = HackathonExportService._joined_text(document.get(key))
+            if text:
+                return text
+        return ""
+
+    @staticmethod
+    def _joined_text(value: Any) -> str:
+        if isinstance(value, list):
+            parts = [str(item).strip() for item in value if str(item).strip()]
+            return "; ".join(parts)
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @staticmethod
+    def _markdown_section(report: str, heading: str) -> str:
+        marker = f"## {heading}"
+        start = report.find(marker)
+        if start < 0:
+            return ""
+        body = report[start + len(marker) :]
+        next_heading = body.find("\n## ")
+        if next_heading >= 0:
+            body = body[:next_heading]
+        lines: list[str] = []
+        for line in body.splitlines():
+            text = line.strip()
+            if not text or text.startswith("Score:"):
+                continue
+            if text in {"- None noted.", "- No checklist comparison was returned."}:
+                continue
+            lines.append(text[2:].strip() if text.startswith("- ") else text)
+        return "; ".join(line for line in lines if line)
+
+    @staticmethod
+    def _number_text(value: Any) -> str:
+        if value is None or value == "":
+            return ""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value).strip()
+        if number.is_integer():
+            return str(int(number))
+        return str(number)
+
+    @staticmethod
+    def _csv_cell(value: Any) -> str:
+        """Empty stays empty. A leading formula character is quoted for Excel."""
+        if value is None:
+            return ""
+        text = str(value)
+        if text.startswith(tuple(_CSV_FORMULA_PREFIXES)):
+            return "'" + text
+        return text
+
+    @staticmethod
+    def _hackathon_slug(name: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+        return slug or "hackathon"
 
     @staticmethod
     def _submission_text(

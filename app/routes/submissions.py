@@ -8,7 +8,7 @@ Student submission routes.
     GET    /submissions                 -> student lists their own submissions
     GET    /submissions/admin/hackathons              -> admin: hackathons + submission counts
     GET    /submissions/admin/hackathons/{id}?page= -> admin: one page of that hackathon's queue
-    POST   /submissions/admin/hackathons/{hackathon_id}/export/google-sheet -> admin: sync Google Sheet
+    GET    /submissions/admin/hackathons/{hackathon_id}/export/csv -> admin: download submissions CSV
     POST   /submissions/admin/hackathons/{hackathon_id}/assign-equally
            -> admin: randomly divide selected submissions among active evaluators
     GET    /submissions/admin/all       -> admin lists all submissions
@@ -49,10 +49,10 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import Response
 
 from app.exceptions import AppError, http_exception_from_value_error
 from app.services.evaluation_orchestration import decide
-from app.models.export_model import GoogleSheetExportRequest, GoogleSheetExportResponse
 from app.middleware.auth_middleware import (
     get_active_user,
     get_admin_user,
@@ -84,10 +84,10 @@ from app.services.auto_ai_evaluation import queue_auto_ai_evaluations
 from app.services.evaluation_job_service import EvaluationJobService
 from app.dependencies import (
     get_evaluation_job_service,
-    get_google_sheets_export_service,
+    get_hackathon_export_service,
     get_submission_service,
 )
-from app.services.google_sheets_export_service import GoogleSheetsExportService
+from app.services.hackathon_export_service import HackathonExportService
 from app.services.submission_service import SubmissionService
 from app.utils.async_io import run_sync
 from app.utils.hackathon_round import submission_github_ai_enabled
@@ -492,38 +492,33 @@ async def list_submissions_for_hackathon_admin(
     )
 
 
-@router.post(
-    "/admin/hackathons/{hackathon_id}/export/google-sheet",
-    response_model=GoogleSheetExportResponse,
-)
-async def sync_hackathon_submissions_google_sheet(
+@router.get("/admin/hackathons/{hackathon_id}/export/csv")
+async def export_hackathon_submissions_csv(
     hackathon_id: str,
-    request: GoogleSheetExportRequest | None = None,
     admin: CurrentUser = Depends(get_admin_user),
-    sheets_service: GoogleSheetsExportService = Depends(get_google_sheets_export_service),
-) -> GoogleSheetExportResponse:
+    export_service: HackathonExportService = Depends(get_hackathon_export_service),
+) -> Response:
     """
-    Admin: sync all hackathon submissions to a linked Google Spreadsheet.
+    Admin: download every submission in the hackathon as one CSV.
 
-    On first sync, either auto-creates a sheet (Workspace Shared Drive folders
-    only) or accepts ``spreadsheet_id`` for a sheet you created and shared with
-    the Firebase service account. Later exports refresh the same sheet.
+    Includes every round. Unevaluated rows keep the submission columns and
+    leave the score cells blank. An unknown hackathon is 404.
     """
+    _ = admin
     try:
-        result = await run_sync(
-            sheets_service.sync_hackathon_submissions,
-            hackathon_id,
-            admin_email=admin.email,
-            spreadsheet_id=request.spreadsheet_id if request else None,
-        )
+        content, filename = await run_sync(export_service.build_export_csv, hackathon_id)
     except AppError:
         raise
-    except Exception as e:
+    except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to sync submissions to Google Sheets",
-        ) from e
-    return GoogleSheetExportResponse(**result)
+            detail="Failed to export submissions",
+        ) from exc
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post(

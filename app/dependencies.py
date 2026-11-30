@@ -23,7 +23,6 @@ from app.services.evaluation_prompt_service import EvaluationPromptService
 from app.services.evaluation_requirement_service import EvaluationRequirementService
 from app.services.firebase import FirebaseService
 from app.services.hackathon_export_service import HackathonExportService
-from app.services.google_sheets_export_service import GoogleSheetsExportService
 from app.services.hackathon_draft_service import HackathonDraftService
 from app.services.hackathon_service import HackathonService
 from app.services.leaderboard_service import LeaderboardService
@@ -255,15 +254,7 @@ def get_hackathon_export_service(request: Request) -> HackathonExportService:
         firebase=container.firebase,
         hackathon_service=container.hackathon_service,
         user_service=container.user_service,
-    )
-
-
-def get_google_sheets_export_service(request: Request) -> GoogleSheetsExportService:
-    container = get_container(request)
-    return GoogleSheetsExportService(
-        firebase=container.firebase,
-        hackathon_service=container.hackathon_service,
-        export_service=get_hackathon_export_service(request),
+        metric_scoring_service=container.metric_scoring_service,
     )
 
 

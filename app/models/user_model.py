@@ -8,6 +8,7 @@ from app.utils.time import OptionalISTDateTime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from app.models.product_model import ProductCategory
 from app.models.string_utils import strip_optional, strip_required
 
 
@@ -226,6 +227,14 @@ class UserResponse(BaseModel):
     university_location: Optional[str] = None
     batch_id: Optional[str] = None
     batch_name: Optional[str] = None
+    product_id: Optional[str] = Field(
+        None, description="Product from GET /products. Empty for staff and older students."
+    )
+    product_name: Optional[str] = None
+    product_category: Optional[ProductCategory] = None
+    is_nxtwave_student: Optional[bool] = Field(
+        None, description="Answer to 'Are you a NxtWave student?' at sign-up."
+    )
     team_leader_name: Optional[str] = None
     team_members: Optional[list[TeamMember]] = None
     approval_status: Optional[ApprovalStatus] = None
@@ -238,8 +247,9 @@ class UserResponse(BaseModel):
     profile_completed: bool = Field(
         True,
         description=(
-            "False until a Super Admin-created admin or custom user verifies email "
-            "and mobile and saves an employee ID."
+            "False until the first-login profile is saved: a Super Admin-created "
+            "admin or custom user (POST /auth/profile/complete), or a student who "
+            "signed up with the short form (POST /auth/student-profile/complete)."
         ),
     )
     email_verified: Optional[bool] = None
@@ -367,6 +377,8 @@ class CurrentUser(BaseModel):
     name: str
     university_id: Optional[str] = None
     batch_id: Optional[str] = None
+    product_id: Optional[str] = None
+    product_category: Optional[str] = None
     approval_status: Optional[ApprovalStatus] = None
     custom_role_id: Optional[str] = None
     permissions: list[str] = Field(default_factory=list)

@@ -362,6 +362,19 @@ class AppSettingsService:
         doc = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
         return normalize_registration_config(doc)
 
+    def get_public_registration_config(self) -> dict[str, Any]:
+        """Flags for the sign-up screens (GET /auth/registration-config).
+
+        Student sign-up always needs the email OTP, so the student email flag
+        is reported as on whatever is stored. The stored toggle still drives
+        the V1 body and the login verification popup.
+        """
+        config = self.get_registration_config()
+        config["student"] = {**config["student"], "email_verification_enabled": True}
+        config["email_verification_enabled"] = True
+        config["student_signup_email_verification_required"] = True
+        return config
+
     def set_registration_config(
         self,
         *,

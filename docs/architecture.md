@@ -282,8 +282,14 @@ Student and evaluator share one registration flow (`VerificationService`). Super
 is the V1 body above (kept unchanged; it can be removed with that property and
 `VerificationService._complete_v1`).
 
-1. `POST /auth/register/start` with only the email. Email OTP follows the student
-   email channel. Mobile is not asked, so it is not checked.
+1. `POST /auth/register/start` with only the email, then `POST /auth/email/send-otp`
+   and `/email/verify-otp`. The email OTP is **always required** for V2, even when the
+   Super Admin student email toggle is off: `register/complete` answers
+   `403 NOT_VERIFIED` for an unverified session and `403 EMAIL_MISMATCH` when the body's
+   email is not the verified one. Changing the email on the session (`register/start`
+   with the same `session_id`) clears the verification, so the new email needs a new
+   OTP. The usual OTP rules apply (6 digits, 10-minute expiry, 60-second resend
+   cooldown, 5 attempts, hourly send caps). Mobile is not asked, so it is not checked.
 2. `POST /auth/register/complete` with name, email, password, `confirm_password`,
    `session_id`, `is_nxtwave_student`, and `product_id` (required when Yes; must be an
    active, non-General product). No → the backend uses the General product. The user
@@ -314,7 +320,7 @@ products do not store a campus list yet (TODO in `_niat_profile_fields`).
 NIAT → NIAT, Non NIAT → `--non-niat-product` (default NxtWave Academy), with
 `is_nxtwave_student` and `profile_completed` true. Dry run unless `--apply`.
 
-`GET /auth/registration-config` is public. It returns a checkbox pair for `student`, `evaluator`, and `application_access` (admin and custom accounts). The two top-level booleans repeat the student pair. The register page reads the pair for the role it is creating, hides Verify for a channel that is off, still collects the email and mobile, and `register/complete` stores that channel as `email_verified` / `phone_verified: false` with `verification_required: false`. Application Access first login (`POST /auth/profile/start` then `/profile/complete`) uses the `application_access` pair the same way. Turning a channel back on does not popup anyone by itself. `PUT /super-admin/settings/registration` saves all three pairs. `POST /super-admin/settings/registration/release` with `{ "batch_size": 20 }` marks the next oldest waiting students, evaluators, and Application Access accounts whose role still has a channel on (`verification_required: true`). It does not send OTP mail. On the next `POST /auth/login` or `GET /auth/me`, `verification_due.email` / `verification_due.mobile` is true only for a released account that still lacks a channel that is on for that role. The popup calls `POST /auth/verification/start`, the existing OTP routes, then `POST /auth/verification/complete`. Older accounts with a missing verified flag are treated as already verified. A registration document saved before per-role checkboxes (only the two top-level booleans) still applies those two values to every role until it is saved again.
+`GET /auth/registration-config` is public. It returns a checkbox pair for `student`, `evaluator`, and `application_access` (admin and custom accounts). The two top-level booleans repeat the student pair. Because V2 student sign-up always needs the email OTP, this public response always reports `student.email_verification_enabled` and the top-level `email_verification_enabled` as true and adds `student_signup_email_verification_required: true`; the stored toggle (Super Admin page, V1 body, login popup) is unchanged. The register page reads the pair for the role it is creating, hides Verify for a channel that is off, still collects the email and mobile, and `register/complete` stores that channel as `email_verified` / `phone_verified: false` with `verification_required: false`. Application Access first login (`POST /auth/profile/start` then `/profile/complete`) uses the `application_access` pair the same way. Turning a channel back on does not popup anyone by itself. `PUT /super-admin/settings/registration` saves all three pairs. `POST /super-admin/settings/registration/release` with `{ "batch_size": 20 }` marks the next oldest waiting students, evaluators, and Application Access accounts whose role still has a channel on (`verification_required: true`). It does not send OTP mail. On the next `POST /auth/login` or `GET /auth/me`, `verification_due.email` / `verification_due.mobile` is true only for a released account that still lacks a channel that is on for that role. The popup calls `POST /auth/verification/start`, the existing OTP routes, then `POST /auth/verification/complete`. Older accounts with a missing verified flag are treated as already verified. A registration document saved before per-role checkboxes (only the two top-level booleans) still applies those two values to every role until it is saved again.
 
 OTP rate limits (Firestore `otp_rate_limits`): **5 sends/hour per email**, **2000/hour per IP** (campus NAT), 60s resend cooldown. Codes are hashed (SHA-256 + pepper).
 

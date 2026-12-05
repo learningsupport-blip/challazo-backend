@@ -147,7 +147,7 @@ Staff invited by a super admin finish their own profile with `POST /auth/profile
 
 `POST /auth/register/complete` accepts two bodies. Sending `is_nxtwave_student` selects V2. The old body (V1: `university_id`, `batch_id`, `niat_id` or `college_id`, `mobile_number`) still works unchanged and can be removed later.
 
-1. `POST /auth/register/start` with `{ "email" }` only, then the email OTP steps above when the student email channel is on. No mobile at sign-up.
+1. `POST /auth/register/start` with `{ "email" }` only, then the email OTP steps above. The email OTP is always required for V2, even when the Super Admin student email toggle is off (`403 NOT_VERIFIED`), and `register/complete` must use the verified email (`403 EMAIL_MISMATCH`). Changing the email clears the verification. No mobile at sign-up.
 2. `GET /products` (public) fills the product dropdown.
 3. `POST /auth/register/complete` with `first_name`, `last_name`, `email`, `password`, `confirm_password`, `session_id`, `is_nxtwave_student`, and `product_id` when `is_nxtwave_student` is true. A student who answers No is put on the General product. The response has `profile_completed: false`, and the session cookie is set.
 4. Until the profile is done, every signed-in route except `/auth/me`, `/auth/csrf`, and the two student-profile routes answers `403 PROFILE_INCOMPLETE`. Public routes (`/products`, `/universities`, batches, logout, phone OTP) keep working.
@@ -187,7 +187,7 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 |---|---|---|
 | `GET` | `/health` | Process health and IST server time |
 | `GET` | `/` | Welcome payload |
-| `GET` | `/auth/registration-config` | Per-role email and mobile verification flags |
+| `GET` | `/auth/registration-config` | Per-role email and mobile verification flags (student email always true; `student_signup_email_verification_required: true`) |
 | `POST` | `/auth/login` | Session cookie |
 | `GET` | `/auth/csrf` | CSRF token for an existing session |
 | `POST` | `/auth/logout` | Clear the cookie |

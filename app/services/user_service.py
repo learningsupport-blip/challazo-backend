@@ -12,6 +12,7 @@ from typing import Any, Optional
 from app.exceptions import ConflictError, InfrastructureError, NotFoundError
 from app.models.user_model import ApprovalStatus, TeamMember, UserResponse, UserRole
 from app.services.firebase import FirebaseService
+from app.services.product_service import ProductService, normalize_product_category
 from app.services.university_service import UniversityService
 from app.utils.time import now_ist, now_ist_iso, parse_to_ist
 
@@ -45,6 +46,8 @@ USER_EXPORT_HEADERS = (
     "Phone Verified",
     "Registered At",
     "Last Updated At",
+    # Appended last so the earlier column positions stay the same for existing sheets.
+    "Product",
 )
 
 
@@ -180,6 +183,7 @@ class UserService:
         role: str | None = None,
         q: str | None = None,
         university_id: str | None = None,
+        product_id: str | None = None,
     ) -> dict[str, Any]:
         """
         One page of non-admin users.
@@ -190,7 +194,9 @@ class UserService:
         a substring of the stored number, so ``98259`` matches
         ``+919640198259``. Newest ``created_at`` first.
         """
-        users, _university = self._matching_users(role=role, q=q, university_id=university_id)
+        users, _university = self._matching_users(
+            role=role, q=q, university_id=university_id, product_id=product_id
+        )
         page = max(int(page), 1)
         page_size = min(max(int(page_size), 1), MAX_USER_PAGE_SIZE)
         start = (page - 1) * page_size
@@ -207,6 +213,7 @@ class UserService:
         role: str | None,
         q: str | None,
         university_id: str | None,
+        product_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Full newest-first list for one role, college, and search.
 
@@ -218,6 +225,7 @@ class UserService:
 
         university = self._require_listed_university(university_id)
         college_id = str(university["id"]) if university else None
+        product = self._require_listed_product(product_id)
         needle = (q or "").strip().lower()
 
         if role:
@@ -227,6 +235,9 @@ class UserService:
 
         if college_id:
             users = [user for user in users if str(user.get("university_id") or "") == college_id]
+
+        if product:
+            users = [user for user in users if str(user.get("product_id") or "") == product["id"]]
 
         if needle:
             users = [user for user in users if self._user_matches_search(user, needle)]
@@ -241,6 +252,7 @@ class UserService:
         role: str | None = "student",
         q: str | None = None,
         university_id: str | None = None,
+        product_id: str | None = None,
     ) -> tuple[bytes, str]:
         """Every matching user as a UTF-8 CSV, plus the download filename.
 
@@ -252,6 +264,7 @@ class UserService:
             role=selected_role,
             q=q,
             university_id=university_id,
+            product_id=product_id,
         )
         filename = f"students-{self._college_slug(university)}-{now_ist():%Y%m%d-%H%M}.csv"
         buffer = io.StringIO()
@@ -277,6 +290,18 @@ class UserService:
         if not university:
             raise ValueError("Unknown university")
         return university
+
+    def _require_listed_product(self, product_id: str | None) -> dict[str, Any] | None:
+        """Return a known product, or None when the filter is omitted (400 otherwise)."""
+        if product_id is None:
+            return None
+        cleaned = product_id.strip()
+        if not cleaned or "/" in cleaned or cleaned in {".", ".."}:
+            raise ValueError("Invalid product id")
+        product = ProductService(firebase=self.firebase).get_product(cleaned)
+        if not product:
+            raise ValueError("Unknown product")
+        return product
 
     @staticmethod
     def _college_slug(university: dict[str, Any] | None) -> str:
@@ -313,6 +338,7 @@ class UserService:
             self._csv_cell(self._yes_no(profile.phone_verified)),
             self._csv_cell(self._export_timestamp(profile.created_at)),
             self._csv_cell(self._export_timestamp(profile.updated_at)),
+            self._csv_cell(profile.product_name),
         ]
 
     @staticmethod
@@ -608,6 +634,14 @@ class UserService:
             university_location=user_data.get("university_location"),
             batch_id=user_data.get("batch_id"),
             batch_name=user_data.get("batch_name"),
+            product_id=user_data.get("product_id") or None,
+            product_name=user_data.get("product_name") or None,
+            product_category=normalize_product_category(user_data.get("product_category")),
+            is_nxtwave_student=(
+                user_data["is_nxtwave_student"]
+                if isinstance(user_data.get("is_nxtwave_student"), bool)
+                else None
+            ),
             team_leader_name=user_data.get("team_leader_name"),
             team_members=[
                 TeamMember(name=member["name"], email=member["email"])

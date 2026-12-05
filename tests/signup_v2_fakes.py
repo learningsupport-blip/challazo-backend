@@ -73,16 +73,26 @@ def add_product(firebase: FakeFirebase, name: str, category: str, **extra) -> di
 
 def seed_campuses(firebase: FakeFirebase) -> None:
     """One NIAT campus with two batches, one Non NIAT college with a batch."""
+    stamp = {
+        "created_by": "admin-1",
+        "created_at": "2026-01-01T10:00:00+05:30",
+        "updated_at": "2026-01-01T10:00:00+05:30",
+    }
     firebase.set_document(
         "universities",
         "uni-niat",
-        {"name": "NIAT Hyderabad", "location": "Hyderabad", "college_type": "NIAT"},
+        {"name": "NIAT Hyderabad", "location": "Hyderabad", "college_type": "NIAT", **stamp},
     )
     firebase.set_document(
         "universities",
         "uni-other",
-        {"name": "Other College", "location": "Pune", "college_type": "Non NIAT"},
+        {"name": "Other College", "location": "Pune", "college_type": "Non NIAT", **stamp},
     )
-    firebase.set_document("batches", "batch-1", {"university_id": "uni-niat", "name": "2024"})
-    firebase.set_document("batches", "batch-2", {"university_id": "uni-niat", "name": "2025"})
-    firebase.set_document("batches", "batch-x", {"university_id": "uni-other", "name": "2024"})
+    for batch_id, university_id, name in (
+        ("batch-1", "uni-niat", "2024"),
+        ("batch-2", "uni-niat", "2025"),
+        ("batch-x", "uni-other", "2024"),
+    ):
+        firebase.set_document(
+            "batches", batch_id, {"university_id": university_id, "name": name, **stamp}
+        )

@@ -183,3 +183,152 @@ def test_hidden_hackathon_blocks_enrollment():
         teams.enroll_solo("hack-1", 0, _student("uni-b", "batch-b1"))
     assert exc.value.code == "NOT_VISIBLE"
     teams.enroll_solo("hack-1", 0, _student("uni-a", "batch-a1", uid="student-a"))
+
+
+# ----- Signup V2: product rule ----------------------------------------------
+
+
+def _product_student(product_id, category, university_id=None, batch_id=None, uid="stu-p"):
+    return CurrentUser(
+        user_id=uid,
+        email=f"{uid}@example.com",
+        role="student",
+        name="Student",
+        university_id=university_id,
+        batch_id=batch_id,
+        product_id=product_id,
+        product_category=category,
+        approval_status="approved",
+    )
+
+
+def _with_products() -> tuple[FakeFirebase, dict]:
+    from app.services.product_service import ProductService
+
+    firebase = _seed()
+    ProductService(firebase=firebase).seed_defaults()
+    products = {p["name"]: p for p in ProductService(firebase=firebase).list_products()}
+    return firebase, products
+
+
+def test_product_rule_is_checked_first():
+    firebase, products = _with_products()
+    service = HackathonService(firebase=firebase)
+    niat, academy = products["NIAT"]["id"], products["NxtWave Academy"]["id"]
+    saved = service.set_visibility(
+        "hack-1",
+        HackathonVisibilityUpdateRequest(
+            all_universities=True, all_batches=True, all_products=False, product_ids=[academy]
+        ),
+    )
+    assert saved["all_products"] is False
+    assert saved["product_ids"] == [academy]
+    assert {item["name"] for item in saved["products"]} >= {"NIAT", "General"}
+
+    hackathon = firebase.get_document("hackathons", "hack-1")
+    assert visible_to_viewer(hackathon, _product_student(academy, "NON_NIAT")) is True
+    assert visible_to_viewer(hackathon, _product_student(niat, "NIAT", "uni-a", "batch-a1")) is False
+    assert visible_to_viewer(hackathon, None) is False
+
+
+def test_campus_rule_applies_only_to_niat_students():
+    firebase, products = _with_products()
+    service = HackathonService(firebase=firebase)
+    service.set_visibility(
+        "hack-1",
+        HackathonVisibilityUpdateRequest(
+            all_universities=False,
+            all_batches=False,
+            university_ids=["uni-a"],
+            batch_ids=["batch-a1"],
+        ),
+    )
+    hackathon = firebase.get_document("hackathons", "hack-1")
+    niat = products["NIAT"]["id"]
+    assert student_can_see(hackathon, "uni-a", "batch-a1", niat, "NIAT") is True
+    assert student_can_see(hackathon, "uni-b", "batch-b1", niat, "NIAT") is False
+    assert student_can_see(hackathon, None, None, products["General"]["id"], "GENERAL") is True
+    assert (
+        student_can_see(hackathon, None, None, products["NxtWave Academy"]["id"], "NON_NIAT")
+        is True
+    )
+
+
+def test_hackathon_saved_before_products_keeps_the_old_rule():
+    # Stored without product fields: campus rule for every student, as before.
+    hackathon = {
+        "visibility": {
+            "all_universities": False,
+            "all_batches": True,
+            "university_ids": ["uni-a"],
+            "batch_ids": [],
+        }
+    }
+    assert student_can_see(hackathon, "uni-a", None, "p-academy", "NON_NIAT") is True
+    assert student_can_see(hackathon, None, None, "p-general", "GENERAL") is False
+    assert student_can_see({"name": "No rule at all"}, None, None, "p-general", "GENERAL") is True
+
+
+def test_product_ids_must_exist_and_select_all_clears_them():
+    firebase, products = _with_products()
+    service = HackathonService(firebase=firebase)
+    with pytest.raises(ValueError, match="products do not exist"):
+        service.set_visibility(
+            "hack-1",
+            HackathonVisibilityUpdateRequest(
+                all_universities=True, all_batches=True, all_products=False, product_ids=["nope"]
+            ),
+        )
+    with pytest.raises(ValueError, match="at least one product"):
+        service.set_visibility(
+            "hack-1",
+            HackathonVisibilityUpdateRequest(
+                all_universities=True, all_batches=True, all_products=False
+            ),
+        )
+    saved = service.set_visibility(
+        "hack-1",
+        HackathonVisibilityUpdateRequest(
+            all_universities=True,
+            all_batches=True,
+            all_products=True,
+            product_ids=[products["NIAT"]["id"]],
+        ),
+    )
+    assert saved["product_ids"] == []
+
+
+def test_enrollment_uses_the_product_rule():
+    firebase, products = _with_products()
+    service = HackathonService(firebase=firebase)
+    academy = products["NxtWave Academy"]["id"]
+    service.set_visibility(
+        "hack-1",
+        HackathonVisibilityUpdateRequest(
+            all_universities=True, all_batches=True, all_products=False, product_ids=[academy]
+        ),
+    )
+    firebase.update_document(
+        "hackathons",
+        "hack-1",
+        {
+            "timeline": [
+                {
+                    "title": "Round 1",
+                    "published": True,
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-12-31",
+                    "max_team_size": 1,
+                }
+            ]
+        },
+    )
+    teams = TeamService(
+        firebase=firebase,
+        hackathon_service=service,
+        user_service=type("Users", (), {"get_user": staticmethod(lambda _uid: {})})(),
+    )
+    with pytest.raises(ForbiddenError) as exc:
+        teams.enroll_solo("hack-1", 0, _product_student(products["NIAT"]["id"], "NIAT"))
+    assert exc.value.code == "NOT_VISIBLE"
+    teams.enroll_solo("hack-1", 0, _product_student(academy, "NON_NIAT", uid="stu-academy"))

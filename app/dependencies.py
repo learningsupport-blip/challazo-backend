@@ -27,6 +27,7 @@ from app.services.hackathon_draft_service import HackathonDraftService
 from app.services.hackathon_service import HackathonService
 from app.services.leaderboard_service import LeaderboardService
 from app.services.metric_scoring_service import MetricScoringService
+from app.services.product_service import ProductService
 from app.services.registration_service import RegistrationService
 from app.services.submission_service import SubmissionService
 from app.services.team_service import TeamService
@@ -69,6 +70,7 @@ class AppContainer:
     app_settings_service: AppSettingsService
     verification_service: VerificationService
     access_service: AccessService
+    product_service: ProductService
 
 
 def build_app_container() -> AppContainer:
@@ -138,6 +140,7 @@ def build_app_container() -> AppContainer:
         university_service=university_service,
     )
     access_service = AccessService(firebase=firebase)
+    product_service = ProductService(firebase=firebase)
 
     logger.info("App service container initialized (shared Firebase + GCS clients)")
     return AppContainer(
@@ -159,6 +162,7 @@ def build_app_container() -> AppContainer:
         app_settings_service=app_settings_service,
         verification_service=verification_service,
         access_service=access_service,
+        product_service=product_service,
     )
 
 
@@ -260,3 +264,7 @@ def get_hackathon_export_service(request: Request) -> HackathonExportService:
 
 def get_verification_service(request: Request) -> VerificationService:
     return get_container(request).verification_service
+
+
+def get_product_service(request: Request) -> ProductService:
+    return get_container(request).product_service

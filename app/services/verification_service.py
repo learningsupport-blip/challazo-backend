@@ -987,9 +987,7 @@ class VerificationService:
         # associate_all_niat_campuses=true allows every NIAT campus; one with
         # false is treated the same for now. Check the product's own campus
         # list here once products can store one.
-        batch = self.university_service.require_batch_for_university(
-            request.batch_id, campus["id"]
-        )
+        batch = self.university_service.require_batch_for_university(request.batch_id, campus["id"])
         self._assert_niat_id_free(request.niat_id, user_id)
         return {
             "university": campus["name"],

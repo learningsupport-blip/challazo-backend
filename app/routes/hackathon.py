@@ -448,7 +448,7 @@ async def list_hackathons(
     current_user: CurrentUser = Depends(get_current_user),
     service: HackathonService = Depends(get_hackathon_service),
 ) -> list[HackathonResponse]:
-    """List hackathons. Students only receive ones open to their product (and NIAT campus and batch)."""
+    """List hackathons. Students only receive ones open to their product (and campus, for NIAT)."""
     hackathons = await run_sync(service.list_hackathons)
     if current_user.role == "student":
         hackathons = [item for item in hackathons if visible_to_viewer(item, current_user)]

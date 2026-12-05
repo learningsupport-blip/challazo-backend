@@ -349,11 +349,7 @@ class PerformanceAnalysisService:
             for row in submissions
             if str(row.get("student_id") or "").strip()
         }
-        eligible = [
-            student
-            for student in students
-            if profile_can_see(hackathon, student)
-        ]
+        eligible = [student for student in students if profile_can_see(hackathon, student)]
         eligible_ids = {str(student.get("id")) for student in eligible}
 
         def _student_type(student: dict[str, Any]) -> str:

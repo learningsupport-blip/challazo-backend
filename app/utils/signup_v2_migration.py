@@ -76,12 +76,8 @@ def migrate_students(
     """Place every product-less student on a product. Returns the counts."""
     products = ProductService(firebase=firebase)
     niat = _resolve_product(products, NIAT_PRODUCT_NAME, PRODUCT_CATEGORY_NIAT, apply=apply)
-    non_niat = _resolve_product(
-        products, non_niat_product, PRODUCT_CATEGORY_NON_NIAT, apply=apply
-    )
-    universities = {
-        str(item.get("id")): item for item in firebase.get_collection("universities")
-    }
+    non_niat = _resolve_product(products, non_niat_product, PRODUCT_CATEGORY_NON_NIAT, apply=apply)
+    universities = {str(item.get("id")): item for item in firebase.get_collection("universities")}
 
     result: dict[str, Any] = {
         "applied": apply,

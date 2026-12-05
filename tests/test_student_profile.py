@@ -56,7 +56,9 @@ def _service(product_name: str = "NIAT"):
 
 
 def _verified_session(service, firebase, phone=PHONE) -> str:
-    started = service.start_student_profile("stu-1", StudentProfileStartRequest(mobile_number=phone))
+    started = service.start_student_profile(
+        "stu-1", StudentProfileStartRequest(mobile_number=phone)
+    )
     service.verify_phone_token(
         VerifyPhoneTokenRequest(
             session_id=started["session_id"],
@@ -203,9 +205,7 @@ def test_mobile_must_be_verified_unless_the_channel_is_off():
     started = service.start_student_profile(
         "stu-1", StudentProfileStartRequest(mobile_number=PHONE)
     )
-    request = StudentProfileCompleteRequest(
-        session_id=started["session_id"], mobile_number=PHONE
-    )
+    request = StudentProfileCompleteRequest(session_id=started["session_id"], mobile_number=PHONE)
     with pytest.raises(ForbiddenError) as exc:
         service.complete_student_profile("stu-1", request)
     assert exc.value.code == "NOT_VERIFIED"
@@ -286,9 +286,7 @@ def test_public_setup_routes_work_without_a_login():
     seed_products(firebase)
     seed_campuses(firebase)
     app.dependency_overrides[get_product_service] = lambda: ProductService(firebase=firebase)
-    app.dependency_overrides[get_university_service] = lambda: UniversityService(
-        firebase=firebase
-    )
+    app.dependency_overrides[get_university_service] = lambda: UniversityService(firebase=firebase)
     try:
         client = TestClient(app)
         assert client.get("/products").status_code == 200

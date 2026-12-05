@@ -11,13 +11,14 @@ Rules:
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, cast
 
 from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.product_model import (
     PRODUCT_CATEGORIES,
     PRODUCT_CATEGORY_GENERAL,
     PRODUCT_CATEGORY_NIAT,
+    ProductCategory,
     ProductCreateRequest,
     ProductUpdateRequest,
 )
@@ -39,10 +40,10 @@ DEFAULT_PRODUCTS: tuple[dict[str, Any], ...] = (
 )
 
 
-def normalize_product_category(value: Any) -> str | None:
+def normalize_product_category(value: Any) -> ProductCategory | None:
     """Stored category, or None for an unknown value."""
     text = str(value or "").strip().upper()
-    return text if text in PRODUCT_CATEGORIES else None
+    return cast(ProductCategory, text) if text in PRODUCT_CATEGORIES else None
 
 
 class ProductService:
@@ -174,10 +175,7 @@ class ProductService:
             if category == PRODUCT_CATEGORY_GENERAL:
                 self._assert_no_other_general(exclude_id=product_id)
             # Leaving NIAT clears the flag unless the admin explicitly sent it.
-            if (
-                category != PRODUCT_CATEGORY_NIAT
-                and "associate_all_niat_campuses" not in fields
-            ):
+            if category != PRODUCT_CATEGORY_NIAT and "associate_all_niat_campuses" not in fields:
                 associate_all = False
                 fields["associate_all_niat_campuses"] = False
         self._assert_associate_rule(category, associate_all)
@@ -221,6 +219,8 @@ class ProductService:
                     name=seed["name"],
                     category=seed["category"],
                     associate_all_niat_campuses=seed["associate_all_niat_campuses"],
+                    profile_verification_enabled=False,
+                    is_active=True,
                 ),
                 created_by="seeder",
             )

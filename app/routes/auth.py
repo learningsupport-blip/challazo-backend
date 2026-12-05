@@ -144,9 +144,7 @@ async def start_student_profile(
     ``POST /auth/student-profile/complete``. ``409 MOBILE_TAKEN`` when another
     account uses the number.
     """
-    started = await run_sync(
-        verification.start_student_profile, current_user.user_id, payload
-    )
+    started = await run_sync(verification.start_student_profile, current_user.user_id, payload)
     return StudentProfileStartResponse(**started)
 
 
@@ -165,9 +163,7 @@ async def complete_student_profile(
     ``university_id`` (campus from GET /universities), ``batch_id`` (from
     GET /universities/{id}/batches) and ``niat_id``. Returns the updated profile.
     """
-    user_data = await run_sync(
-        verification.complete_student_profile, current_user.user_id, payload
-    )
+    user_data = await run_sync(verification.complete_student_profile, current_user.user_id, payload)
     return _profile_response(current_user.user_id, user_data, user_service, access_service)
 
 

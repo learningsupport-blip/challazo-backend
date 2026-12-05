@@ -227,7 +227,9 @@ def test_product_rule_is_checked_first():
 
     hackathon = firebase.get_document("hackathons", "hack-1")
     assert visible_to_viewer(hackathon, _product_student(academy, "NON_NIAT")) is True
-    assert visible_to_viewer(hackathon, _product_student(niat, "NIAT", "uni-a", "batch-a1")) is False
+    assert (
+        visible_to_viewer(hackathon, _product_student(niat, "NIAT", "uni-a", "batch-a1")) is False
+    )
     assert visible_to_viewer(hackathon, None) is False
 
 

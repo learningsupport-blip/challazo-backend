@@ -181,4 +181,3 @@ def test_product_routes_public_and_admin():
 def test_custom_roles_need_product_management():
     assert permission_for_path("/products") == "product_management"
     assert permission_for_path("/products/abc") == "product_management"
-

@@ -507,14 +507,16 @@ class VerificationService:
         """
         Short sign-up: name, email, password, and product only.
 
-        Email follows the registration config. Mobile is not asked here, so it
-        is not checked; the student adds it on first login. Until then
-        ``profile_completed`` is false and the app returns PROFILE_INCOMPLETE.
+        Email OTP is always required here, even when the Super Admin student
+        email toggle is off. Mobile is not asked here, so it is not checked;
+        the student adds it on first login. Until then ``profile_completed`` is
+        false and the app returns PROFILE_INCOMPLETE.
         """
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_REGISTER)
         self._assert_session_role(session, "student")
-        email_verified, _ = self._registration_verified_flags(session, request, check_phone=False)
+        self._require_signup_email_verified(session, request.email)
+        email_verified = True
         self._assert_identifiers_available(request.email, None)
 
         if request.is_nxtwave_student:
@@ -1108,6 +1110,25 @@ class VerificationService:
                     code="IDENTIFIER_MISMATCH",
                 )
         return email_on, phone_on
+
+    @staticmethod
+    def _require_signup_email_verified(session: dict[str, Any], email: str) -> None:
+        """V2 student sign-up: the session's email must be OTP-verified and match.
+
+        Changing the email on the session (register/start) clears
+        ``email_verified``, so an earlier verification never carries over.
+        """
+        if not session.get("email_verified"):
+            raise ForbiddenError(
+                "Verify your email with the OTP before signing up",
+                code="NOT_VERIFIED",
+            )
+        session_email = str(session.get("email") or "").strip()
+        if not session_email or session_email != email:
+            raise ForbiddenError(
+                "Email does not match the verified email",
+                code="EMAIL_MISMATCH",
+            )
 
     def _require_verified_identifiers(self, session: dict[str, Any]) -> tuple[str, str]:
         if not session.get("email_verified") or not session.get("phone_verified"):

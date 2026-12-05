@@ -20,7 +20,7 @@ from app.dependencies import (
     get_verification_service,
 )
 from app.services.access_service import AccessService
-from app.models.settings_model import RegistrationConfigResponse
+from app.models.settings_model import PublicRegistrationConfigResponse
 from app.models.user_model import (
     ChangePasswordRequest,
     CurrentUser,
@@ -167,19 +167,22 @@ async def complete_student_profile(
     return _profile_response(current_user.user_id, user_data, user_service, access_service)
 
 
-@router.get("/registration-config", response_model=RegistrationConfigResponse)
+@router.get("/registration-config", response_model=PublicRegistrationConfigResponse)
 async def registration_config(
     service: AppSettingsService = Depends(get_app_settings_service),
-) -> RegistrationConfigResponse:
+) -> PublicRegistrationConfigResponse:
     """
     Public flags for register and Application Access profile screens.
 
     Read ``student``, ``evaluator``, or ``application_access``. When a channel
     is false, hide its Verify button. The form still collects the email and
     mobile number. The two top-level booleans repeat the student flags.
+
+    Student sign-up always needs the email OTP: ``student.email_verification_enabled``
+    is always true here and ``student_signup_email_verification_required`` is true.
     """
-    config = await run_sync(service.get_registration_config)
-    return RegistrationConfigResponse(**config)
+    config = await run_sync(service.get_public_registration_config)
+    return PublicRegistrationConfigResponse(**config)
 
 
 @router.post("/verification/start", response_model=AccountVerificationStartResponse)
@@ -275,8 +278,10 @@ async def register_complete(
     A channel the Super Admin turned off is stored as not yet verified.
     Issues the same one-day session cookie as POST /auth/login.
 
-    V2 body (``is_nxtwave_student`` present): email is the only channel checked,
-    and the response has ``profile_completed: false``. Send the student to the
+    V2 body (``is_nxtwave_student`` present): the email OTP is always required,
+    even with the student email toggle off (``403 NOT_VERIFIED``), and the email
+    must be the verified one (``403 EMAIL_MISMATCH``). Mobile is not checked.
+    The response has ``profile_completed: false``. Send the student to the
     profile screen (``POST /auth/student-profile/start`` then ``/complete``);
     other routes answer ``403 PROFILE_INCOMPLETE`` until then. A V1 body
     (campus, batch, IDs, and mobile) behaves exactly as before.

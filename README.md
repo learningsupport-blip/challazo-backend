@@ -90,6 +90,8 @@ When `ENVIRONMENT` is not `production`, interactive docs are on:
 | Role | `super_admin` |
 | Password | `password` on that user in `app/utils/seeder.py` |
 
+It also creates the default products when no product with that name exists: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL).
+
 The seed does not create sample students, evaluators, or AI prompts. Admins are created later from Application Access. A previous bootstrap login `admin@nxtwave.co.in` is deleted on startup if it still exists. Set `SEED_ON_STARTUP=false` in production after the Super Admin exists. A seed failure is logged and does not stop the process.
 
 This process writes to the Firebase project in `.env`. A local run against a shared project creates that Super Admin there.
@@ -141,6 +143,21 @@ In development, email OTP is printed in the server log unless `EMAIL_PROVIDER=sm
 
 Staff invited by a super admin finish their own profile with `POST /auth/profile/start` and `POST /auth/profile/complete`.
 
+### Student sign-up V2 (short form)
+
+`POST /auth/register/complete` accepts two bodies. Sending `is_nxtwave_student` selects V2. The old body (V1: `university_id`, `batch_id`, `niat_id` or `college_id`, `mobile_number`) still works unchanged and can be removed later.
+
+1. `POST /auth/register/start` with `{ "email" }` only, then the email OTP steps above when the student email channel is on. No mobile at sign-up.
+2. `GET /products` (public) fills the product dropdown.
+3. `POST /auth/register/complete` with `first_name`, `last_name`, `email`, `password`, `confirm_password`, `session_id`, `is_nxtwave_student`, and `product_id` when `is_nxtwave_student` is true. A student who answers No is put on the General product. The response has `profile_completed: false`, and the session cookie is set.
+4. Until the profile is done, every signed-in route except `/auth/me`, `/auth/csrf`, and the two student-profile routes answers `403 PROFILE_INCOMPLETE`. Public routes (`/products`, `/universities`, batches, logout, phone OTP) keep working.
+5. `POST /auth/student-profile/start` with `{ "mobile_number" }` (the portal linked mobile number). Then Firebase Phone Auth and `POST /auth/verify-phone-token` with the returned `session_id`. Skip the phone step when `mobile_verification_required` is false.
+6. `POST /auth/student-profile/complete` with `session_id` and `mobile_number`. A NIAT-product student also sends `university_id` (campus), `batch_id`, and `niat_id`. The response is the updated profile with `profile_completed: true`.
+
+Field errors: `PRODUCT_ID_REQUIRED`, `PRODUCT_INACTIVE`, `PRODUCT_NOT_SELECTABLE`, `PRODUCT_NOT_FOUND`, `MOBILE_TAKEN`, `CAMPUS_REQUIRED`, `CAMPUS_NOT_NIAT`, `BATCH_REQUIRED`, `BATCH_UNIVERSITY_MISMATCH`, `NIAT_ID_REQUIRED`, `NIAT_ID_TAKEN`, `NOT_VERIFIED`, `IDENTIFIER_MISMATCH`, `PROFILE_ALREADY_COMPLETE`.
+
+Existing students are put on a product with `python scripts/migrate_signup_v2.py` (dry run; add `--apply` to write).
+
 ### Password reset
 
 1. `POST /auth/forgot-password/start` — `{ "email" }`.
@@ -178,10 +195,11 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 | `POST` | `/auth/email/send-otp` | Send email OTP |
 | `POST` | `/auth/email/verify-otp` | Check email OTP |
 | `POST` | `/auth/verify-phone-token` | Check Firebase phone token |
-| `POST` | `/auth/register/complete` | Create the student |
+| `POST` | `/auth/register/complete` | Create the student (V2 short body, or the V1 body) |
 | `POST` | `/auth/register/evaluator/complete` | Create a pending evaluator |
 | `POST` | `/auth/forgot-password/start` | Start password reset |
 | `POST` | `/auth/forgot-password/reset` | Set a new password |
+| `GET` | `/products` | Active products for the sign-up dropdown (never General) |
 
 ### Signed-in user — `/auth`
 
@@ -192,6 +210,8 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 | `POST` | `/auth/change-password` | Change password (current password required) |
 | `POST` | `/auth/profile/start` | Start staff email/mobile verification |
 | `POST` | `/auth/profile/complete` | Save staff employee id |
+| `POST` | `/auth/student-profile/start` | V2 student first login: start portal linked mobile verification |
+| `POST` | `/auth/student-profile/complete` | V2 student first login: save mobile (and campus, batch, NIAT ID for NIAT) |
 | `POST` | `/auth/verification/start` | Account verification session |
 | `POST` | `/auth/verification/complete` | Finish account verification |
 
@@ -218,7 +238,7 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 | `POST` | `/hackathons/{id}/rounds/{round_index}/publish` | admin | Publish a round to students |
 | `GET` | `/hackathons/{id}/themes` | signed in | Themes for the submission form |
 | `GET`/`PUT` | `/hackathons/{id}/evaluators` | admin | Roster allowed on the assign dropdown |
-| `GET`/`PUT` | `/hackathons/{id}/visibility` | admin | Universities and batches that can see it |
+| `GET`/`PUT` | `/hackathons/{id}/visibility` | admin | Products, then campuses (universities) and batches, that can see it |
 | `GET`/`PUT` | `/hackathons/{id}/submission-limit` | admin | 1, 2, or 3 submissions per round |
 | `GET`/`PUT` | `/hackathons/{id}/report-publishing` | admin | Auto-publish approved reports |
 | `GET`/`PUT`/`DELETE` | `/hackathons/{id}/video-analysis-prompts` | admin | Hackathon prompt overrides |
@@ -231,6 +251,8 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 | `POST` | `/hackathons/{id}/rounds/{round_index}/winners/announce` | super admin | Email winners |
 
 Round index is 0-based. Publish is rejected after the round's end minute in IST. Students see a round only after it is published. Submissions are open from `start_time` through `end_time` (missing times are 00:00 and 23:59).
+
+Visibility order for a student: the product rule first (`all_products`, or the student's `product_id` in `product_ids`). Only NIAT-product students are then checked against the campus and batch rule. A hackathon saved before the product fields existed keeps the old campus and batch check for every student until visibility is saved again.
 
 Leaderboard rank uses `final_score` on submissions whose `review_status` is `approved`. Students on a hackathon they cannot see receive `404`.
 
@@ -303,7 +325,8 @@ Direct browser upload needs GCS CORS that includes the frontend origin. The buck
 | Prefix | Operations |
 |---|---|
 | `/themes` | Create, list, get, patch, delete |
-| `/universities` | `GET /universities` is public (registration dropdown). Create, update, and delete, plus `/{id}/batches`, are admin |
+| `/universities` | Campuses. `GET /universities` is public (registration and profile dropdown). Create, update, and delete, plus `/{id}/batches`, are admin |
+| `/products` | `GET /products` is public (sign-up dropdown). `GET /products/admin`, `POST /products`, `PATCH /products/{id}`, `DELETE /products/{id}` are admin (custom roles need Product Management). Delete is refused with `409 PRODUCT_HAS_USERS` while students use the product: deactivate it with `is_active: false`. Only one General product exists, and it cannot be deactivated or deleted |
 | `/evaluation-requirements` | CRUD, plus `/{id}/scoring-setup`, `/{id}/metric-scoring` get, put, delete |
 | `/ai-evaluation-metric-scoring` | Scorecard CRUD by scoring id |
 | `/ai-evaluation-prompts` | List, get, and replace a prompt by key |
@@ -314,7 +337,7 @@ Direct browser upload needs GCS CORS that includes the frontend origin. The buck
 |---|---|---|
 | `/admin/overview` | admin | Counts for the dashboard |
 | `/admin/analysis` | admin | Hackathon and evaluator performance. Custom roles need the Analysis permission |
-| `/admin/users` | admin | Paginated user list |
+| `/admin/users` | admin | Paginated user list. Filters: `role`, `q`, `university_id`, `product_id`. `/admin/users/export` takes the same filters; the CSV ends with a Product column |
 | `/admin/user/{user_id}` | admin | Get, patch, delete |
 | `/admin/evaluators` | admin | Approved and all evaluator lists |
 | `/admin/evaluators/pending` | admin | Waiting for approval |

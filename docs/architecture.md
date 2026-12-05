@@ -131,7 +131,8 @@ Startup (`lifespan`):
 | `teams` | `/hackathons` | Round enrollment, create/join team, join codes |
 | `submissions` | `/submissions` | Upload, assign, evaluate, GitHub AI, review, Sheets export |
 | `theme` | `/themes` | Reusable problem themes |
-| `university` | `/universities` | Admin catalogue; public list for student register |
+| `university` | `/universities` | Admin catalogue of campuses; public list for student register and profile |
+| `product` | `/products` | Admin product catalogue; public list for the sign-up dropdown |
 | `evaluation_requirement` | `/evaluation-requirements` | Rubric / form field definitions |
 | `evaluation_prompt` | `/ai-evaluation-prompts` | Gemini prompt templates |
 | `metric_scoring` | `/ai-evaluation-metric-scoring` | Per-field scoring config |
@@ -165,6 +166,7 @@ flowchart TB
   MS[MetricScoringService]
   RS[RegistrationService]
   AS[AppSettingsService]
+  PS[ProductService]
 
   US --> FB
   VS --> FB
@@ -172,6 +174,8 @@ flowchart TB
   TH --> FB
   UN --> FB
   VS --> UN
+  PS --> FB
+  VS --> PS
   ER --> FB
   EP --> FB
   MS --> FB
@@ -271,6 +275,45 @@ Student and evaluator share one registration flow (`VerificationService`). Super
    That college id is unique only within the same university
    (`409 COLLEGE_ID_TAKEN`).
 
+#### Sign-up V2 (short form) and the student first-login profile
+
+`POST /auth/register/complete` picks its shape in one place,
+`RegisterCompleteRequest.is_v2`: a body with `is_nxtwave_student` is V2, anything else
+is the V1 body above (kept unchanged; it can be removed with that property and
+`VerificationService._complete_v1`).
+
+1. `POST /auth/register/start` with only the email. Email OTP follows the student
+   email channel. Mobile is not asked, so it is not checked.
+2. `POST /auth/register/complete` with name, email, password, `confirm_password`,
+   `session_id`, `is_nxtwave_student`, and `product_id` (required when Yes; must be an
+   active, non-General product). No → the backend uses the General product. The user
+   doc stores `product_id`, `product_name`, `product_category`, `is_nxtwave_student`,
+   `role: student`, `approval_status: approved`, `profile_completed: false`,
+   `mobile_no: null`, `phone_verified: false`.
+3. Like Super Admin-created staff, a user with `profile_completed: false` gets
+   `403 PROFILE_INCOMPLETE` from `get_current_user` on every route except `/auth/me`,
+   `/auth/csrf`, and the profile routes. Public routes (products, campuses, batches,
+   logout, phone token) need no login and are not blocked.
+4. `POST /auth/student-profile/start` with the portal linked mobile number opens a
+   `verification_sessions` doc with `purpose: student_profile` bound to the user
+   (`409 MOBILE_TAKEN` if another account has it). The browser runs Firebase Phone
+   Auth and calls `POST /auth/verify-phone-token`. The NxtWave portal OTP check
+   replaces this in a later phase (`products.profile_verification_enabled` is stored
+   for it, with no effect yet).
+5. `POST /auth/student-profile/complete`. Every category needs the verified mobile
+   (required only while the student mobile channel is on, same as staff profiles).
+   NIAT also needs `university_id` (a NIAT campus, `CAMPUS_NOT_NIAT` otherwise),
+   `batch_id` of that campus (`BATCH_UNIVERSITY_MISMATCH`), and a unique `niat_id`
+   (`NIAT_ID_TAKEN`); `college_type: NIAT` is set so Analysis still counts them.
+   NON_NIAT and GENERAL need only the mobile. Then `profile_completed: true`.
+
+`associate_all_niat_campuses: false` currently allows any NIAT campus too, because
+products do not store a campus list yet (TODO in `_niat_profile_fields`).
+
+`scripts/migrate_signup_v2.py` puts existing students on a product: `college_type`
+NIAT → NIAT, Non NIAT → `--non-niat-product` (default NxtWave Academy), with
+`is_nxtwave_student` and `profile_completed` true. Dry run unless `--apply`.
+
 `GET /auth/registration-config` is public. It returns a checkbox pair for `student`, `evaluator`, and `application_access` (admin and custom accounts). The two top-level booleans repeat the student pair. The register page reads the pair for the role it is creating, hides Verify for a channel that is off, still collects the email and mobile, and `register/complete` stores that channel as `email_verified` / `phone_verified: false` with `verification_required: false`. Application Access first login (`POST /auth/profile/start` then `/profile/complete`) uses the `application_access` pair the same way. Turning a channel back on does not popup anyone by itself. `PUT /super-admin/settings/registration` saves all three pairs. `POST /super-admin/settings/registration/release` with `{ "batch_size": 20 }` marks the next oldest waiting students, evaluators, and Application Access accounts whose role still has a channel on (`verification_required: true`). It does not send OTP mail. On the next `POST /auth/login` or `GET /auth/me`, `verification_due.email` / `verification_due.mobile` is true only for a released account that still lacks a channel that is on for that role. The popup calls `POST /auth/verification/start`, the existing OTP routes, then `POST /auth/verification/complete`. Older accounts with a missing verified flag are treated as already verified. A registration document saved before per-role checkboxes (only the two top-level booleans) still applies those two values to every role until it is saved again.
 
 OTP rate limits (Firestore `otp_rate_limits`): **5 sends/hour per email**, **2000/hour per IP** (campus NAT), 60s resend cooldown. Codes are hashed (SHA-256 + pepper).
@@ -293,7 +336,7 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 
 | Collection | Document | Purpose |
 |------------|----------|---------|
-| `users` | Firebase uid | Profile, `role` (`super_admin`, `admin`, `evaluator`, `student`, `custom`), `custom_role_id`, `approval_status`. Student Management pages with `GET /admin/users?page=1&page_size=15&role=student&q=`. An optional `university_id` keeps only that college, and `total` is the filtered count. An unknown or malformed id is 400. `GET /admin/users/export` downloads that same filtered list as one UTF-8 CSV. Omitting `page` still returns the full non-admin array. `GET /admin/overview` returns the Overview counts and the newest five pending evaluators. |
+| `users` | Firebase uid | Profile, `role` (`super_admin`, `admin`, `evaluator`, `student`, `custom`), `custom_role_id`, `approval_status`. Student Management pages with `GET /admin/users?page=1&page_size=15&role=student&q=`. An optional `university_id` keeps only that college, an optional `product_id` keeps only that product, and `total` is the filtered count. An unknown or malformed id is 400. `GET /admin/users/export` downloads that same filtered list as one UTF-8 CSV. Omitting `page` still returns the full non-admin array. `GET /admin/overview` returns the Overview counts and the newest five pending evaluators. |
 | `roles` | role slug (`admin`, `student`, `theme-editor`) | Named roles and their permission keys. The built-in Admin and Student roles are seeded and cannot be edited. A custom role's document id is its name slug. Custom users store `role=custom` and `custom_role_id`. Assigning the Admin role stores `role=admin`. |
 
 `DELETE /admin/access/users/{id}` removes an Admin or custom-role login from Firestore and Firebase Auth. A Super Admin account cannot be deleted.
@@ -308,7 +351,8 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 | `submissions` | submission id | Student work, scorecard, review, GitHub AI |
 | `analysis` | submission id | Gemini video result (report, checklist, scores) |
 | `themes` | theme id | Problem catalogue |
-| `universities` | university id | Admin-created university (name, location, `college_type` `NIAT` or `Non NIAT`). A missing type is treated as NIAT |
+| `universities` | university id | Admin-created university, shown as "campus" in the API docs (name, location, `college_type` `NIAT` or `Non NIAT`). A missing type is treated as NIAT |
+| `products` | product id | NxtWave programme a student belongs to: `name` (unique), `category` (`NIAT`, `NON_NIAT`, `GENERAL`), `associate_all_niat_campuses` (NIAT only), `profile_verification_enabled` (stored for the future portal check), `is_active`. Exactly one GENERAL product, which cannot be deactivated or deleted. A product students use cannot be deleted or change category (`PRODUCT_HAS_USERS`). Seeded by name on startup: NIAT, NxtWave Academy, NxtWave Launchpad, General. Users snapshot `product_name` and `product_category` |
 | `batches` | batch id | Batch name scoped to one `university_id`. Register only lists that university's batches. |
 | `evaluation_requirements` | requirement id | Rubric / form fields |
 | `ai_evaluation_prompts` | prompt key | Gemini prompt templates |
@@ -342,7 +386,7 @@ Stored on `TimelineRound`:
 
 Super Admin can approve every evaluator-submitted review for one hackathon from Settings: `POST /hackathons/{id}/evaluation-approvals/approve-all`. Only `status=completed` and `review_status=pending_review` are approved, using the score already stored. Those rows become eligible for the leaderboard. The student-facing board still needs the existing per-round publish. Built-in Admin cannot call this route.
 
-Hackathon visibility (`hackathons.visibility`) is set from Hackathon Settings, not at create time. `all_universities` and `all_batches` default to true, so existing hackathons stay on every student dashboard. A specific list is the intersection: the student's `university_id` and `batch_id` must both match. Select-all stays open to universities and batches created later. Students who do not match are omitted from `GET /hackathons` and the catalog, and `GET /hackathons/{id}`, enrollment, and submit return as if the hackathon does not exist (`404` or `NOT_VISIBLE`). Staff are not filtered. Anonymous catalog visitors only see hackathons with both select-all flags on.
+Hackathon visibility (`hackathons.visibility`) is set from Hackathon Settings, not at create time. `all_products`, `all_universities`, and `all_batches` default to true, so existing hackathons stay on every student dashboard. For a student the product rule comes first: `all_products`, or their `product_id` in `product_ids`. Only NIAT-category students (and older students without a product) are then checked against the campus rule, where a specific list is the intersection: the student's `university_id` and `batch_id` must both match. NON_NIAT and GENERAL students skip the campus rule. A stored rule without `all_products` (saved before Signup V2) is checked the old way, campus rule for every student, until visibility is saved again. Select-all stays open to products, universities, and batches created later. Students who do not match are omitted from `GET /hackathons` and the catalog, and `GET /hackathons/{id}`, enrollment, and submit return as if the hackathon does not exist (`404` or `NOT_VISIBLE`). Staff are not filtered. Anonymous catalog visitors only see hackathons with all three select-all flags on.
 
 Computed `round_status`: `draft` | `scheduled` | `open` | `closed` from the IST start and end clock. `start_time` and `end_time` are `HH:MM`. A missing time is `00:00` and `23:59`, so older hackathons stay open for the whole day. Submissions open at the start minute and stay open through the end minute, for both the hackathon and the round.
 
@@ -537,6 +581,7 @@ app/
 docs/
 └── architecture.md         # this file
 tests/                      # pytest characterization + feature tests
+scripts/                    # one-off data migrations (dry run by default)
 cloudbuild.yaml
 Dockerfile
 ```

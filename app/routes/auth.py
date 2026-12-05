@@ -48,6 +48,9 @@ from app.models.verification_model import (
     StaffProfileCompleteResponse,
     StaffProfileStartRequest,
     StaffProfileStartResponse,
+    StudentProfileCompleteRequest,
+    StudentProfileStartRequest,
+    StudentProfileStartResponse,
     VerificationOkResponse,
     VerifyPhoneTokenRequest,
 )
@@ -120,6 +123,52 @@ async def complete_staff_profile(
         payload,
     )
     return StaffProfileCompleteResponse(**completed)
+
+
+@router.post(
+    "/student-profile/start",
+    response_model=StudentProfileStartResponse,
+    status_code=200,
+)
+async def start_student_profile(
+    payload: StudentProfileStartRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    verification: VerificationService = Depends(get_verification_service),
+) -> StudentProfileStartResponse:
+    """
+    First login after the short sign-up: start verifying the portal linked mobile number.
+
+    Then run Firebase Phone Auth in the browser and call
+    ``POST /auth/verify-phone-token`` with the returned ``session_id`` (skip it
+    when ``mobile_verification_required`` is false), then
+    ``POST /auth/student-profile/complete``. ``409 MOBILE_TAKEN`` when another
+    account uses the number.
+    """
+    started = await run_sync(
+        verification.start_student_profile, current_user.user_id, payload
+    )
+    return StudentProfileStartResponse(**started)
+
+
+@router.post("/student-profile/complete", response_model=UserResponse, status_code=200)
+async def complete_student_profile(
+    payload: StudentProfileCompleteRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    verification: VerificationService = Depends(get_verification_service),
+    user_service: UserService = Depends(get_user_service),
+    access_service: AccessService = Depends(get_access_service),
+) -> UserResponse:
+    """
+    Finish the student profile and unlock the app (``profile_completed: true``).
+
+    Every product: the verified ``mobile_number``. NIAT product: also
+    ``university_id`` (campus from GET /universities), ``batch_id`` (from
+    GET /universities/{id}/batches) and ``niat_id``. Returns the updated profile.
+    """
+    user_data = await run_sync(
+        verification.complete_student_profile, current_user.user_id, payload
+    )
+    return _profile_response(current_user.user_id, user_data, user_service, access_service)
 
 
 @router.get("/registration-config", response_model=RegistrationConfigResponse)
@@ -229,6 +278,12 @@ async def register_complete(
 
     A channel the Super Admin turned off is stored as not yet verified.
     Issues the same one-day session cookie as POST /auth/login.
+
+    V2 body (``is_nxtwave_student`` present): email is the only channel checked,
+    and the response has ``profile_completed: false``. Send the student to the
+    profile screen (``POST /auth/student-profile/start`` then ``/complete``);
+    other routes answer ``403 PROFILE_INCOMPLETE`` until then. A V1 body
+    (campus, batch, IDs, and mobile) behaves exactly as before.
     """
     created = await run_sync(verification.complete, payload)
     id_token = await run_sync(
@@ -248,6 +303,7 @@ async def register_complete(
         name=created["name"],
         role=created["role"],
         approval_status=created.get("approval_status"),
+        profile_completed=created.get("profile_completed", True),
         message="Registration successful",
         csrf_token=csrf_token,
     ).model_dump()

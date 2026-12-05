@@ -163,6 +163,8 @@ def _authenticate_token(
         name=user_data.get("name", ""),
         university_id=user_data.get("university_id"),
         batch_id=user_data.get("batch_id"),
+        product_id=user_data.get("product_id") or None,
+        product_category=user_data.get("product_category") or None,
         approval_status=approval_status,
         custom_role_id=user_data.get("custom_role_id"),
         permissions=access.permissions_for(user_data),
@@ -170,29 +172,33 @@ def _authenticate_token(
     )
 
 
+# Signed-in routes a user may still call while ``profile_completed`` is false.
+# Logout, phone OTP, GET /products, and the campus and batch lists need no
+# login, so they are never blocked.
 _PROFILE_SETUP_PATHS = (
     "/auth/me",
     "/auth/csrf",
     "/auth/profile/start",
     "/auth/profile/complete",
+    "/auth/student-profile/start",
+    "/auth/student-profile/complete",
 )
 
 
 def _enforce_profile_ready(current_user: CurrentUser, path: str) -> None:
-    """Block app screens until a new staff user finishes email, mobile, and employee ID."""
+    """Block app screens until a new staff user or V2 student finishes the first-login profile."""
     if current_user.profile_completed:
         return
     clean = (path or "").split("?", 1)[0]
     if clean in _PROFILE_SETUP_PATHS:
         return
+    if current_user.role == "student":
+        message = "Complete your profile (portal linked mobile number and details) to continue."
+    else:
+        message = "Verify your email and mobile number and add your employee ID before continuing."
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail={
-            "code": "PROFILE_INCOMPLETE",
-            "message": (
-                "Verify your email and mobile number and add your employee ID " "before continuing."
-            ),
-        },
+        detail={"code": "PROFILE_INCOMPLETE", "message": message},
     )
 
 

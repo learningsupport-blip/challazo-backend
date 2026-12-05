@@ -134,13 +134,14 @@ def build_app_container() -> AppContainer:
         firebase=firebase,
         storage_client=storage_client,
     )
+    product_service = ProductService(firebase=firebase)
     verification_service = VerificationService(
         firebase=firebase,
         user_service=user_service,
         university_service=university_service,
+        product_service=product_service,
     )
     access_service = AccessService(firebase=firebase)
-    product_service = ProductService(firebase=firebase)
 
     logger.info("App service container initialized (shared Firebase + GCS clients)")
     return AppContainer(

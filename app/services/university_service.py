@@ -118,8 +118,7 @@ class UniversityService:
             if "total_students" in request.model_fields_set
             else _stored_total_students(existing.get("total_students"))
         )
-        if college_type == COLLEGE_TYPE_NIAT and total_students is None:
-            raise ValueError("Total students is required when college type is NIAT")
+        # Headcount is optional (NIAT Campus Management creates with name and location only).
         if college_type != COLLEGE_TYPE_NIAT:
             total_students = None
 

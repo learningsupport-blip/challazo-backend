@@ -238,9 +238,8 @@ def test_require_university():
     assert exc.value.code == "UNKNOWN_UNIVERSITY"
 
 
-def test_niat_university_requires_total_students_and_non_niat_rejects_it():
-    with pytest.raises(ValidationError):
-        UniversityCreateRequest(name="NIAT", location="Hyderabad")
+def test_niat_total_students_is_optional_and_non_niat_rejects_it():
+    assert UniversityCreateRequest(name="NIAT", location="Hyderabad").total_students is None
     with pytest.raises(ValidationError):
         UniversityCreateRequest(
             name="Other",
@@ -273,3 +272,103 @@ def test_batch_stores_strength():
         created_by="admin-1",
     )
     assert batch["total_students"] == 36
+
+
+def test_create_with_only_name_and_location_is_niat_without_headcount():
+    service, firebase = _service()
+    created = service.create_university(
+        UniversityCreateRequest(name="NIAT", location="Chennai"),
+        created_by="admin-1",
+    )
+    assert created["college_type"] == "NIAT"
+    assert created["total_students"] is None
+    stored = firebase.get_document("universities", created["id"])
+    assert stored["college_type"] == "NIAT"
+    assert "total_students" not in stored
+
+
+def test_old_body_with_total_students_still_works():
+    service, firebase = _service()
+    created = service.create_university(
+        UniversityCreateRequest(
+            name="NIAT", location="Hyderabad", college_type="NIAT", total_students=120
+        ),
+        created_by="admin-1",
+    )
+    assert created["total_students"] == 120
+    assert firebase.get_document("universities", created["id"])["total_students"] == 120
+
+
+def test_update_with_only_name_or_location():
+    service, firebase = _service()
+    bare = service.create_university(
+        UniversityCreateRequest(name="NIAT", location="Chennai"),
+        created_by="admin-1",
+    )
+    renamed = service.update_university(bare["id"], UniversityUpdateRequest(name="NIAT South"))
+    assert renamed["name"] == "NIAT South"
+    assert renamed["location"] == "Chennai"
+    assert renamed["college_type"] == "NIAT"
+    assert renamed["total_students"] is None
+    moved = service.update_university(bare["id"], UniversityUpdateRequest(location="Madurai"))
+    assert moved["location"] == "Madurai"
+    assert moved["total_students"] is None
+
+    # An existing campus keeps its stored headcount when only name/location change.
+    counted = service.create_university(
+        UniversityCreateRequest(name="NIAT", location="Pune", total_students=200),
+        created_by="admin-1",
+    )
+    edited = service.update_university(
+        counted["id"], UniversityUpdateRequest(name="NIAT West", location="Pune City")
+    )
+    assert (edited["name"], edited["location"]) == ("NIAT West", "Pune City")
+    assert edited["total_students"] == 200
+    assert firebase.get_document("universities", counted["id"])["total_students"] == 200
+
+    # A headcount can still be added later, or cleared.
+    added = service.update_university(bare["id"], UniversityUpdateRequest(total_students=90))
+    assert added["total_students"] == 90
+    cleared = service.update_university(bare["id"], UniversityUpdateRequest(total_students=None))
+    assert cleared["total_students"] is None
+
+
+def test_existing_university_without_college_type_or_headcount_still_reads():
+    service, firebase = _service()
+    firebase.set_document(
+        "universities",
+        "legacy",
+        {"name": "Old Campus", "location": "Vizag", "created_by": "admin-1"},
+    )
+    item = service.get_university("legacy")
+    assert item["college_type"] == "NIAT"
+    assert item["total_students"] is None
+    updated = service.update_university("legacy", UniversityUpdateRequest(location="Visakhapatnam"))
+    assert updated["location"] == "Visakhapatnam"
+
+
+def test_create_route_accepts_name_and_location_only():
+    from fastapi.testclient import TestClient
+
+    from app.dependencies import get_university_service
+    from app.main import app
+    from app.middleware.auth_middleware import get_admin_user
+    from app.models.user_model import CurrentUser
+
+    service, _ = _service()
+    app.dependency_overrides[get_university_service] = lambda: service
+    app.dependency_overrides[get_admin_user] = lambda: CurrentUser(
+        user_id="admin-1", email="a@x.com", role="admin", name="Admin"
+    )
+    try:
+        client = TestClient(app)
+        response = client.post("/universities", json={"name": "NIAT", "location": "Chennai"})
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["college_type"] == "NIAT"
+        assert body["total_students"] is None
+        patched = client.patch(f"/universities/{body['id']}", json={"name": "NIAT Chennai"})
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["name"] == "NIAT Chennai"
+    finally:
+        app.dependency_overrides.clear()

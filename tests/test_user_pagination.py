@@ -384,6 +384,7 @@ def test_page_query_returns_an_object_and_a_bare_get_stays_a_list():
         role="student",
         q="sanjay",
         university_id="uni-niat",
+        product_id=None,
     )
     assert isinstance(bare.json(), list)
     assert bare.json()[0]["id"] == "s1"

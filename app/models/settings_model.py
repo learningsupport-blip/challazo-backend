@@ -92,6 +92,18 @@ class RegistrationConfigResponse(BaseModel):
     mobile_verification_enabled: bool = True
 
 
+class PublicRegistrationConfigResponse(RegistrationConfigResponse):
+    """GET /auth/registration-config: the stored flags plus fixed sign-up rules."""
+
+    student_signup_email_verification_required: bool = Field(
+        True,
+        description=(
+            "Always true. Student sign-up (V2) needs the email OTP even when the "
+            "Super Admin student email toggle is off, so never hide its Verify button."
+        ),
+    )
+
+
 class RegistrationConfigUpdate(BaseModel):
     """Save the email and mobile checkbox for every role."""
 

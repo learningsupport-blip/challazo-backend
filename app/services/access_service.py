@@ -49,6 +49,11 @@ ASSIGNABLE_PERMISSIONS: tuple[dict[str, str], ...] = (
         "label": "Batch Management",
         "group": "General Management",
     },
+    {
+        "key": "product_management",
+        "label": "Product Management",
+        "group": "General Management",
+    },
 )
 ASSIGNABLE_PERMISSION_KEYS: frozenset[str] = frozenset(
     item["key"] for item in ASSIGNABLE_PERMISSIONS
@@ -75,6 +80,7 @@ _PATH_PERMISSIONS: tuple[tuple[str, str], ...] = (
     ("/ai-evaluation-metric-scoring", "requirements"),
     ("/ai-evaluation-prompts", "video_analysis"),
     ("/universities", "university_management"),
+    ("/products", "product_management"),
 )
 
 _RESERVED_ROLE_KEYS = frozenset({"super_admin", "admin", "evaluator", "student", "custom"})

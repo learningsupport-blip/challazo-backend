@@ -411,8 +411,10 @@ class HackathonVisibility(BaseModel):
 
     all_universities: bool = True
     all_batches: bool = True
+    all_products: bool = True
     university_ids: list[str] = Field(default_factory=list)
     batch_ids: list[str] = Field(default_factory=list)
+    product_ids: list[str] = Field(default_factory=list)
 
 
 class HackathonResponse(BaseModel):
@@ -483,8 +485,8 @@ class HackathonResponse(BaseModel):
     visibility: HackathonVisibility = Field(
         default_factory=HackathonVisibility,
         description=(
-            "Which universities and batches see this hackathon. "
-            "Both flags true means every student."
+            "Which products, universities (campuses), and batches see this hackathon. "
+            "All three flags true means every student."
         ),
     )
     auto_publish_reports: bool = Field(
@@ -653,7 +655,12 @@ class ReportPublishingResponse(BaseModel):
 
 
 class HackathonVisibilityUpdateRequest(BaseModel):
-    """Replace who can see this hackathon on the student dashboard."""
+    """
+    Replace who can see this hackathon on the student dashboard.
+
+    A student must first match the product rule. Only NIAT-product students
+    are then checked against the campus (university) and batch rule.
+    """
 
     all_universities: bool = Field(
         ...,
@@ -663,10 +670,18 @@ class HackathonVisibilityUpdateRequest(BaseModel):
         ...,
         description="True selects every batch, including ones created later.",
     )
+    all_products: bool = Field(
+        True,
+        description="True selects every product, including ones created later. Default true.",
+    )
     university_ids: list[str] = Field(default_factory=list)
     batch_ids: list[str] = Field(default_factory=list)
+    product_ids: list[str] = Field(
+        default_factory=list,
+        description="Product ids from GET /products/admin when all_products is false.",
+    )
 
-    @field_validator("university_ids", "batch_ids")
+    @field_validator("university_ids", "batch_ids", "product_ids")
     @classmethod
     def dedupe_ids(cls, value: list[str]) -> list[str]:
         seen: list[str] = []
@@ -691,13 +706,23 @@ class VisibilityBatchOption(BaseModel):
     name: str
 
 
+class VisibilityProductOption(BaseModel):
+    id: str
+    name: str
+    category: str
+    is_active: bool = True
+
+
 class HackathonVisibilityResponse(BaseModel):
-    """Settings payload: the saved rule plus every university and batch."""
+    """Settings payload: the saved rule plus every product, university, and batch."""
 
     hackathon_id: str
     all_universities: bool
     all_batches: bool
+    all_products: bool = True
     university_ids: list[str] = Field(default_factory=list)
     batch_ids: list[str] = Field(default_factory=list)
+    product_ids: list[str] = Field(default_factory=list)
     universities: list[VisibilityUniversityOption] = Field(default_factory=list)
     batches: list[VisibilityBatchOption] = Field(default_factory=list)
+    products: list[VisibilityProductOption] = Field(default_factory=list)

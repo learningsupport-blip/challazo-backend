@@ -22,7 +22,8 @@ from app.exceptions import (
     NotFoundError,
     TooManyRequestsError,
 )
-from app.models.university_model import COLLEGE_TYPE_NON_NIAT
+from app.models.product_model import PRODUCT_CATEGORY_NIAT
+from app.models.university_model import COLLEGE_TYPE_NIAT, COLLEGE_TYPE_NON_NIAT
 from app.models.verification_model import (
     EmailSendOtpRequest,
     EmailVerifyOtpRequest,
@@ -32,12 +33,15 @@ from app.models.verification_model import (
     RegisterCompleteRequest,
     StaffProfileCompleteRequest,
     StaffProfileStartRequest,
+    StudentProfileCompleteRequest,
+    StudentProfileStartRequest,
     RegisterStartRequest,
     VerifyPhoneTokenRequest,
     validate_nxtwave_email,
 )
 from app.services.email_service import EmailService, get_email_service
 from app.services.firebase import FirebaseService
+from app.services.product_service import ProductService, normalize_product_category
 from app.services.registration_service import RegistrationService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
@@ -55,6 +59,7 @@ PURPOSE_REGISTER = "register"
 PURPOSE_PASSWORD_RESET = "password_reset"
 PURPOSE_STAFF_PROFILE = "staff_profile"
 PURPOSE_ACCOUNT = "account_verification"
+PURPOSE_STUDENT_PROFILE = "student_profile"
 SESSION_TTL = timedelta(minutes=30)
 OTP_TTL = timedelta(minutes=10)
 RESEND_COOLDOWN = timedelta(seconds=60)
@@ -99,10 +104,12 @@ class VerificationService:
         email_service: EmailService | None = None,
         now_fn: Callable[[], datetime] | None = None,
         generate_otp_fn: Callable[[], str] | None = None,
+        product_service: ProductService | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.user_service = user_service or UserService(firebase=self.firebase)
         self.university_service = university_service or UniversityService(firebase=self.firebase)
+        self.product_service = product_service or ProductService(firebase=self.firebase)
         self.email_service = email_service or get_email_service(firebase=self.firebase)
         self._now = now_fn or now_ist
         self._generate_otp = generate_otp_fn or generate_otp
@@ -481,11 +488,91 @@ class VerificationService:
                 "NIAT ID is required for this university",
                 code="NIAT_ID_REQUIRED",
             )
-        if self.user_service.find_by_field("niat_id", niat_id):
-            raise ConflictError("NIAT ID is already registered", code="NIAT_ID_TAKEN")
+        self._assert_niat_id_free(niat_id)
         return college_type, niat_id, None
 
+    def _assert_niat_id_free(self, niat_id: str, user_id: str | None = None) -> None:
+        taken = self.user_service.find_by_field("niat_id", niat_id)
+        if taken and (user_id is None or taken.get("id") != user_id):
+            raise ConflictError("NIAT ID is already registered", code="NIAT_ID_TAKEN")
+
     def complete(self, request: RegisterCompleteRequest) -> dict[str, Any]:
+        """Create a student account from either sign-up body (see RegisterCompleteRequest)."""
+        if request.is_v2:
+            return self._complete_v2(request)
+        # V1 (legacy long form). Remove with RegisterCompleteRequest.is_v2.
+        return self._complete_v1(request)
+
+    def _complete_v2(self, request: RegisterCompleteRequest) -> dict[str, Any]:
+        """
+        Short sign-up: name, email, password, and product only.
+
+        Email OTP is always required here, even when the Super Admin student
+        email toggle is off. Mobile is not asked here, so it is not checked;
+        the student adds it on first login. Until then ``profile_completed`` is
+        false and the app returns PROFILE_INCOMPLETE.
+        """
+        session = self._load_session(request.session_id)
+        self._assert_purpose(session, PURPOSE_REGISTER)
+        self._assert_session_role(session, "student")
+        self._require_signup_email_verified(session, request.email)
+        email_verified = True
+        self._assert_identifiers_available(request.email, None)
+
+        if request.is_nxtwave_student:
+            product = self.product_service.require_signup_product(request.product_id)
+        else:
+            product = self.product_service.require_general_product()
+
+        display_name = f"{request.first_name} {request.last_name}".strip()
+        registration = RegistrationService(firebase=self.firebase, user_service=self.user_service)
+        registration._ensure_email_available(request.email)
+        user_id = registration._create_auth_user(request.email, request.password, display_name)
+        now = now_ist_iso()
+        try:
+            self.firebase.set_document(
+                "users",
+                user_id,
+                {
+                    "first_name": request.first_name,
+                    "last_name": request.last_name,
+                    "name": display_name,
+                    "email": request.email,
+                    "is_nxtwave_student": bool(request.is_nxtwave_student),
+                    "product_id": product["id"],
+                    "product_name": product["name"],
+                    "product_category": product["category"],
+                    "mobile_no": None,
+                    "role": "student",
+                    "approval_status": "approved",
+                    "email_verified": email_verified,
+                    "phone_verified": False,
+                    "verification_required": False,
+                    "profile_completed": False,
+                    "signup_version": 2,
+                    "team_name": None,
+                    "team_members": [],
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+        except Exception:
+            registration._rollback_auth_user(user_id)
+            raise
+
+        self.firebase.delete_document(SESSIONS, request.session_id)
+        return {
+            "user_id": user_id,
+            "email": request.email,
+            "name": display_name,
+            "role": "student",
+            "approval_status": "approved",
+            "profile_completed": False,
+            "password": request.password,
+        }
+
+    def _complete_v1(self, request: RegisterCompleteRequest) -> dict[str, Any]:
+        assert request.university_id and request.batch_id and request.mobile_number
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_REGISTER)
         self._assert_session_role(session, "student")
@@ -796,7 +883,9 @@ class VerificationService:
             raise ConflictError("Profile is already complete", code="PROFILE_ALREADY_COMPLETE")
         return user
 
-    def _assert_phone_available(self, phone: str, user_id: str) -> None:
+    def _assert_phone_available(
+        self, phone: str, user_id: str, *, code: str = "PHONE_TAKEN"
+    ) -> None:
         matches = [self.user_service.find_by_field("mobile_no", phone)]
         national = phone[3:] if phone.startswith("+91") and len(phone) == 13 else ""
         if national:
@@ -805,8 +894,134 @@ class VerificationService:
             if match and match.get("id") != user_id:
                 raise ConflictError(
                     "An account with this mobile number already exists",
-                    code="PHONE_TAKEN",
+                    code=code,
                 )
+
+    # ----- Student first-login profile (V2 sign-up) --------------------------
+
+    def start_student_profile(
+        self, user_id: str, request: StudentProfileStartRequest
+    ) -> dict[str, Any]:
+        """
+        Open a phone verification session bound to this student.
+
+        Next: Firebase Phone Auth in the browser, then
+        ``POST /auth/verify-phone-token`` with this session id (skip when
+        ``mobile_verification_required`` is false), then
+        ``POST /auth/student-profile/complete``.
+        """
+        user = self._require_student_profile(user_id)
+        self._assert_phone_available(request.mobile_number, user_id, code="MOBILE_TAKEN")
+        doc = self._new_session_doc(
+            str(user.get("email") or "").strip().lower(),
+            request.mobile_number,
+            self._now(),
+            role="student",
+            purpose=PURPOSE_STUDENT_PROFILE,
+            user_id=user_id,
+        )
+        # The login email is already the account's; only the mobile is checked here.
+        doc["email_verified"] = True
+        session_id = new_uuid()
+        self.firebase.set_document(SESSIONS, session_id, doc)
+        return {
+            "session_id": session_id,
+            "mobile_number": request.mobile_number,
+            "mobile_verification_required": self._student_mobile_otp_on(),
+            "product_category": normalize_product_category(user.get("product_category")),
+        }
+
+    def complete_student_profile(
+        self, user_id: str, request: StudentProfileCompleteRequest
+    ) -> dict[str, Any]:
+        """Save the mobile (and campus, batch, NIAT ID for NIAT) and unlock the app."""
+        user = self._require_student_profile(user_id)
+        session = self._load_session(request.session_id)
+        self._assert_purpose(session, PURPOSE_STUDENT_PROFILE)
+        if str(session.get("user_id") or "") != user_id:
+            raise ForbiddenError(
+                "This verification session belongs to another account",
+                code="SESSION_INVALID",
+            )
+        phone_on = self._student_mobile_otp_on()
+        if phone_on and not session.get("phone_verified"):
+            raise ForbiddenError(
+                "Mobile number must be verified before this profile can be saved",
+                code="NOT_VERIFIED",
+            )
+        if str(session.get("phone") or "").strip() != request.mobile_number:
+            raise ForbiddenError(
+                "Submitted mobile does not match the verified number",
+                code="IDENTIFIER_MISMATCH",
+            )
+        self._assert_phone_available(request.mobile_number, user_id, code="MOBILE_TAKEN")
+
+        updates: dict[str, Any] = {
+            "mobile_no": request.mobile_number,
+            "phone_verified": phone_on,
+            "profile_completed": True,
+        }
+        category = normalize_product_category(user.get("product_category"))
+        if category == PRODUCT_CATEGORY_NIAT:
+            updates.update(self._niat_profile_fields(user_id, request))
+
+        self.user_service.update_user(user_id, updates)
+        self.firebase.delete_document(SESSIONS, request.session_id)
+        return self.user_service.get_user(user_id) or {}
+
+    def _niat_profile_fields(
+        self,
+        user_id: str,
+        request: StudentProfileCompleteRequest,
+    ) -> dict[str, Any]:
+        """Campus, batch and NIAT ID for a NIAT-product student."""
+        if not request.university_id:
+            raise BadRequestError("Select your campus", code="CAMPUS_REQUIRED")
+        if not request.batch_id:
+            raise BadRequestError("Select your batch", code="BATCH_REQUIRED")
+        if not request.niat_id:
+            raise BadRequestError("NIAT ID is required", code="NIAT_ID_REQUIRED")
+
+        campus = self.university_service.require_university(request.university_id)
+        if campus["college_type"] != COLLEGE_TYPE_NIAT:
+            raise BadRequestError("Select a NIAT campus", code="CAMPUS_NOT_NIAT")
+        # TODO(signup-v2): products have no campus list yet. A product with
+        # associate_all_niat_campuses=true allows every NIAT campus; one with
+        # false is treated the same for now. Check the product's own campus
+        # list here once products can store one.
+        batch = self.university_service.require_batch_for_university(request.batch_id, campus["id"])
+        self._assert_niat_id_free(request.niat_id, user_id)
+        return {
+            "university": campus["name"],
+            "university_id": campus["id"],
+            "university_location": campus["location"],
+            "batch_id": batch["id"],
+            "batch_name": batch["name"],
+            "college_type": COLLEGE_TYPE_NIAT,
+            "niat_id": request.niat_id,
+            "college_id": None,
+        }
+
+    def _require_student_profile(self, user_id: str) -> dict[str, Any]:
+        user = self.user_service.get_user(user_id)
+        if not user:
+            raise NotFoundError("User not found", code="USER_NOT_FOUND")
+        if user.get("role") != "student":
+            raise ForbiddenError(
+                "This account does not need a student profile",
+                code="PROFILE_NOT_REQUIRED",
+            )
+        if user.get("profile_completed") is not False:
+            raise ConflictError("Profile is already complete", code="PROFILE_ALREADY_COMPLETE")
+        return user
+
+    def _student_mobile_otp_on(self) -> bool:
+        from app.services.app_settings_service import AppSettingsService, channels_for_role
+
+        channels = channels_for_role(
+            AppSettingsService(firebase=self.firebase).get_registration_config(), "student"
+        )
+        return bool(channels["mobile_verification_enabled"])
 
     @staticmethod
     def _assert_purpose(session: dict[str, Any], expected: str) -> None:
@@ -857,18 +1072,19 @@ class VerificationService:
         return stored in candidates or stored.replace(" ", "") in candidates
 
     def _registration_verified_flags(
-        self, session: dict[str, Any], request: Any
+        self, session: dict[str, Any], request: Any, *, check_phone: bool = True
     ) -> tuple[bool, bool]:
         """Require OTP only for channels Application config currently has on.
 
         A channel that is off is stored as unverified so a later batch can ask.
+        ``check_phone=False`` is the V2 short sign-up, which collects no mobile.
         """
         from app.services.app_settings_service import AppSettingsService, channels_for_role
 
         config = AppSettingsService(firebase=self.firebase).get_registration_config()
         channels = channels_for_role(config, str(session.get("role") or "student"))
         email_on = channels["email_verification_enabled"]
-        phone_on = channels["mobile_verification_enabled"]
+        phone_on = channels["mobile_verification_enabled"] and check_phone
         session_email = str(session.get("email") or "").strip()
         session_phone = str(session.get("phone") or "").strip()
         if email_on:
@@ -894,6 +1110,25 @@ class VerificationService:
                     code="IDENTIFIER_MISMATCH",
                 )
         return email_on, phone_on
+
+    @staticmethod
+    def _require_signup_email_verified(session: dict[str, Any], email: str) -> None:
+        """V2 student sign-up: the session's email must be OTP-verified and match.
+
+        Changing the email on the session (register/start) clears
+        ``email_verified``, so an earlier verification never carries over.
+        """
+        if not session.get("email_verified"):
+            raise ForbiddenError(
+                "Verify your email with the OTP before signing up",
+                code="NOT_VERIFIED",
+            )
+        session_email = str(session.get("email") or "").strip()
+        if not session_email or session_email != email:
+            raise ForbiddenError(
+                "Email does not match the verified email",
+                code="EMAIL_MISMATCH",
+            )
 
     def _require_verified_identifiers(self, session: dict[str, Any]) -> tuple[str, str]:
         if not session.get("email_verified") or not session.get("phone_verified"):

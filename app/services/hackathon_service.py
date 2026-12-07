@@ -20,6 +20,7 @@ from app.models.hackathon_model import (
 )
 from app.services.evaluation_requirement_service import EvaluationRequirementService
 from app.services.firebase import FirebaseService
+from app.services.product_service import ProductService
 from app.services.theme_service import ThemeService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
@@ -254,7 +255,7 @@ class HackathonService:
         return {"hackathon_id": hackathon_id, "max_submissions": limit}
 
     def get_visibility(self, hackathon_id: str) -> dict[str, Any]:
-        """Saved audience plus every university and batch for the settings form."""
+        """Saved audience plus every product, university, and batch for the settings form."""
         existing = self.get_hackathon(hackathon_id)
         if not existing:
             raise ValueError("Hackathon not found")
@@ -281,6 +282,15 @@ class HackathonService:
                 }
                 for item in batches
             ],
+            "products": [
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "category": item["category"],
+                    "is_active": item["is_active"],
+                }
+                for item in ProductService(firebase=self.firebase).list_products()
+            ],
         }
 
     def set_visibility(
@@ -288,7 +298,7 @@ class HackathonService:
         hackathon_id: str,
         request: HackathonVisibilityUpdateRequest,
     ) -> dict[str, Any]:
-        """Replace the audience. Select-all stays open to campuses created later."""
+        """Replace the audience. Select-all stays open to products and campuses created later."""
         if not self.get_hackathon(hackathon_id):
             raise ValueError("Hackathon not found")
         universities, batches = self._visibility_catalog()
@@ -316,6 +326,17 @@ class HackathonService:
             ]
             if outside:
                 raise ValueError("Each selected batch must belong to a selected university")
+        product_ids = list(request.product_ids)
+        if request.all_products:
+            product_ids = []
+        elif not product_ids:
+            raise ValueError("Select at least one product, or choose all products")
+        else:
+            known_products = {
+                item["id"] for item in ProductService(firebase=self.firebase).list_products()
+            }
+            if any(item not in known_products for item in product_ids):
+                raise ValueError("One or more products do not exist")
         self.firebase.update_document(
             self.collection,
             hackathon_id,
@@ -323,8 +344,10 @@ class HackathonService:
                 "visibility": {
                     "all_universities": request.all_universities,
                     "all_batches": request.all_batches,
+                    "all_products": request.all_products,
                     "university_ids": university_ids,
                     "batch_ids": batch_ids,
+                    "product_ids": product_ids,
                 },
                 "updated_at": now_ist_iso(),
             },

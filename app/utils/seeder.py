@@ -305,6 +305,7 @@ class DatabaseSeeder:
                 self.seed_user(seed_user)
 
             self._seed_builtin_admin_role()
+            self._seed_products()
             self._seed_profile_password()
             self._backfill_legacy_users()
 
@@ -322,6 +323,17 @@ class DatabaseSeeder:
             AccessService(firebase=self.firebase).seed_builtin_admin_role()
         except Exception as e:
             logger.warning("Could not seed the Admin role: %s", str(e))
+
+    def _seed_products(self) -> None:
+        """Default products (NIAT, NxtWave Academy, NxtWave Launchpad, General), by name."""
+        try:
+            from app.services.product_service import ProductService
+
+            created = ProductService(firebase=self.firebase).seed_defaults()
+            if created:
+                logger.info("Seeded products: %s", ", ".join(created))
+        except Exception as e:
+            logger.warning("Could not seed products: %s", str(e))
 
     def _seed_profile_password(self) -> None:
         """Idempotently seed admin Profile Password (default ``12345678``)."""

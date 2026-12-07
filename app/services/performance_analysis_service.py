@@ -17,7 +17,7 @@ from app.services.firebase import FirebaseService
 from app.services.leaderboard_service import assign_competition_ranks, select_top_entries
 from app.services.university_service import _stored_total_students
 from app.utils.hackathon_round import submission_round_index
-from app.utils.hackathon_visibility import normalize_visibility, student_can_see
+from app.utils.hackathon_visibility import normalize_visibility, profile_can_see
 from app.utils.time import parse_to_ist
 
 
@@ -349,11 +349,7 @@ class PerformanceAnalysisService:
             for row in submissions
             if str(row.get("student_id") or "").strip()
         }
-        eligible = [
-            student
-            for student in students
-            if student_can_see(hackathon, student.get("university_id"), student.get("batch_id"))
-        ]
+        eligible = [student for student in students if profile_can_see(hackathon, student)]
         eligible_ids = {str(student.get("id")) for student in eligible}
 
         def _student_type(student: dict[str, Any]) -> str:

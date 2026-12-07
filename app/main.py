@@ -21,6 +21,7 @@ from app.routes import (
     internal_jobs,
     metric_scoring,
     performance_analysis,
+    product,
     settings,
     submissions,
     teams,
@@ -135,6 +136,7 @@ app.include_router(hackathon.router)
 app.include_router(teams.router)
 app.include_router(theme.router)
 app.include_router(university.router)
+app.include_router(product.router)
 app.include_router(evaluation_requirement.router)
 app.include_router(evaluation_prompt.router)
 app.include_router(metric_scoring.router)

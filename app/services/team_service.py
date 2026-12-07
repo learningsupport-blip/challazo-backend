@@ -33,7 +33,7 @@ from app.services.submission.uniqueness import (
 )
 from app.services.user_service import UserService
 from app.utils.hackathon_schedule import closed_on_message, opens_on_message, window_status
-from app.utils.hackathon_visibility import student_can_see
+from app.utils.hackathon_visibility import profile_can_see, student_can_see
 from app.utils.ids import new_uuid
 from app.utils.hackathon_round import (
     TeamBounds,
@@ -843,19 +843,25 @@ class TeamService:
     def _assert_visible_to_student(self, hackathon: dict[str, Any], user: CurrentUser) -> None:
         if user.role != "student":
             return
-        if student_can_see(hackathon, user.university_id, user.batch_id):
+        if student_can_see(
+            hackathon,
+            user.university_id,
+            user.batch_id,
+            user.product_id,
+            user.product_category,
+        ):
             return
         raise ForbiddenError(
-            "This hackathon is not open to your university and batch.",
+            "This hackathon is not open to your product, campus, or batch.",
             code="NOT_VISIBLE",
         )
 
     def _assert_visible_to_student_id(self, hackathon: dict[str, Any], student_id: str) -> None:
         profile = self.user_service.get_user(student_id) or {}
-        if student_can_see(hackathon, profile.get("university_id"), profile.get("batch_id")):
+        if profile_can_see(hackathon, profile):
             return
         raise ForbiddenError(
-            "This hackathon is not open to your university and batch.",
+            "This hackathon is not open to your product, campus, or batch.",
             code="NOT_VISIBLE",
         )
 

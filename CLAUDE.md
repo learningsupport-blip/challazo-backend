@@ -31,7 +31,12 @@ docker-compose up                 # production-style service on :8000
 docker-compose --profile dev up   # hot-reload dev service
 ```
 
-Note: `pytest`/`pytest-asyncio` are configured as dev dependencies but there is no `tests/` directory yet.
+Tests live in `tests/` (pytest, with in-memory fake Firebase classes per suite; no live Firebase needed). On Windows machines where Smart App Control blocks gRPC, run them from WSL.
+
+```bash
+# Signup V2 data migration (dry run; add --apply to write)
+python scripts/migrate_signup_v2.py --env-file .env.development.local
+```
 
 ## Architecture
 
@@ -40,7 +45,7 @@ Note: `pytest`/`pytest-asyncio` are configured as dev dependencies but there is 
 Layered, with a strict dependency direction: **routes → services → `FirebaseService`**. Models are Pydantic schemas; middleware supplies auth dependencies.
 
 - **`app/main.py`** — app factory, CORS allow-list, global `AppError` / `ValueError`→400 / `Exception`→500 handlers, and a `lifespan` that builds `AppContainer` and optionally runs `DatabaseSeeder`.
-- **`app/routes/`** — `auth`, `admin`, `hackathon`, `teams`, `submissions`, `theme`, `evaluation_requirement`, `evaluation_prompt`, `metric_scoring`, `settings`, `internal_jobs`.
+- **`app/routes/`** — `auth`, `admin`, `hackathon`, `teams`, `submissions`, `theme`, `university`, `product`, `evaluation_requirement`, `evaluation_prompt`, `metric_scoring`, `settings`, `internal_jobs`.
 - **`app/services/`** — business logic. `FirebaseService` is the only thing that touches Firestore/Firebase Auth directly; all other services depend on it.
 - **`app/models/`** — Pydantic request/response schemas.
 - **`app/middleware/auth_middleware.py`** — FastAPI dependencies, not ASGI middleware.
@@ -55,6 +60,7 @@ Layered, with a strict dependency direction: **routes → services → `Firebase
 - Login (`POST /auth/login`) does **not** use the Admin SDK to mint tokens. It calls the Firebase Identity Toolkit REST API (`signInWithPassword`) with `FIREBASE_WEB_API_KEY`, then sets an HttpOnly `access_token` cookie (Bearer still works for Swagger).
 - Protected routes depend on `get_current_user`, which verifies the cookie/Bearer JWT (shape + project `aud`, then Admin SDK) and loads `users/{uid}` to attach `role`. A token valid in Firebase but with **no Firestore user doc → 404**.
 - Admin-only routes depend on `get_admin_user` (`role == "admin"`). Roles live on the Firestore user document, not Firebase custom claims. Evaluators also need `approval_status == approved`.
+- `profile_completed: false` (Super Admin-created staff, and students from the short V2 sign-up) makes `get_current_user` answer `403 PROFILE_INCOMPLETE` everywhere except the profile routes listed in `_PROFILE_SETUP_PATHS`. Student sign-up V1 vs V2 is decided only by `RegisterCompleteRequest.is_v2`; see "Sign-up V2" in [docs/architecture.md](docs/architecture.md).
 
 ### Video evaluation flow (async, polling-based)
 

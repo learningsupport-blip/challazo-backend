@@ -70,6 +70,10 @@ async def export_users(
         None,
         description="University document id. When set, the file contains only that college.",
     ),
+    product_id: Optional[str] = Query(
+        None,
+        description="Product id from GET /products/admin. When set, only users on that product.",
+    ),
     admin: CurrentUser = Depends(get_admin_user),
     user_service: UserService = Depends(get_user_service),
 ) -> Response:
@@ -86,6 +90,7 @@ async def export_users(
             role=role.strip().lower() if role else "student",
             q=q,
             university_id=university_id,
+            product_id=product_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -137,6 +142,13 @@ async def get_users(
             "university_id are returned. Options come from GET /universities."
         ),
     ),
+    product_id: Optional[str] = Query(
+        None,
+        description=(
+            "Product id. When set with page, only users on that product. "
+            "Options come from GET /products/admin. An unknown id is 400."
+        ),
+    ),
     admin: CurrentUser = Depends(get_admin_user),
     user_service: UserService = Depends(get_user_service),
 ) -> PaginatedUsersResponse | list[UserResponse]:
@@ -145,7 +157,8 @@ async def get_users(
 
     Without ``page``, returns every student and evaluator as a JSON array
     (dashboard counts). With ``page``, returns ``{ items, total, page, page_size }``.
-    ``university_id`` limits that page to one college and composes with ``role`` and ``q``.
+    ``university_id`` (campus) and ``product_id`` limit that page and compose with
+    ``role`` and ``q``.
     """
     _ = admin
     try:
@@ -160,6 +173,7 @@ async def get_users(
             role=role.strip().lower() if role else None,
             q=q,
             university_id=university_id,
+            product_id=product_id,
         )
         return PaginatedUsersResponse(
             items=[user_service.to_user_response(user["id"], user) for user in payload["items"]],

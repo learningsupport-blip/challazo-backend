@@ -46,7 +46,10 @@ class UniversityCreateRequest(BaseModel):
         None,
         ge=1,
         le=1_000_000,
-        description="Campus headcount. Required when college_type is NIAT. Omit for Non NIAT.",
+        description=(
+            "Optional campus headcount (NIAT only). Omit to create with name and location "
+            "only; batches carry their own strength."
+        ),
     )
 
     @field_validator("name", "location", mode="before")
@@ -56,8 +59,6 @@ class UniversityCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def total_students_only_for_niat(self) -> "UniversityCreateRequest":
-        if self.college_type == COLLEGE_TYPE_NIAT and self.total_students is None:
-            raise ValueError("Total students is required when college type is NIAT")
         if self.college_type != COLLEGE_TYPE_NIAT and self.total_students is not None:
             raise ValueError("Total students applies only when college type is NIAT")
         return self
@@ -73,7 +74,10 @@ class UniversityUpdateRequest(BaseModel):
         None,
         ge=1,
         le=1_000_000,
-        description="Campus headcount. Send only when the university is or becomes NIAT.",
+        description=(
+            "Optional campus headcount. Send only when the university is or becomes NIAT. "
+            "Omit to keep the current value."
+        ),
     )
 
     @field_validator("name", "location", mode="before")

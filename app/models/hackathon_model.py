@@ -257,11 +257,29 @@ class HackathonCreateRequest(BaseModel):
     )
     timeline: list[TimelineRound] = Field(default_factory=list)
     prizes: HackathonPrizes
+    all_products: bool = Field(
+        True,
+        description="True opens the hackathon to every product. Stored in visibility.",
+    )
+    product_ids: list[str] = Field(
+        default_factory=list,
+        description="Products that can see and register when all_products is false.",
+    )
 
     @field_validator("name", "description", "guidelines", "evaluator_guidelines", mode="before")
     @classmethod
     def normalize_required_text(cls, value: str) -> str:
         return strip_required(value)
+
+    @field_validator("product_ids")
+    @classmethod
+    def dedupe_product_ids(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
 
     @field_validator("hackathon_url")
     @classmethod
@@ -504,6 +522,19 @@ class HackathonResponse(BaseModel):
         None,
         description="Time-limited HTTPS URL for the banner image.",
     )
+    registration_required: bool = Field(
+        False,
+        description=(
+            "Students must POST /hackathons/{id}/register before teams, enrollment, "
+            "or submissions. False for hackathons created before registration existed."
+        ),
+    )
+    is_registered: Optional[bool] = Field(None, description="Signed-in student only.")
+    is_eligible: Optional[bool] = Field(None, description="Signed-in student only.")
+    not_eligible_reason: Optional[str] = Field(
+        None,
+        description="PRODUCT_NOT_ELIGIBLE | CAMPUS_NOT_ELIGIBLE | BATCH_NOT_ELIGIBLE",
+    )
     created_by: str
     created_at: ISTDateTime
     updated_at: ISTDateTime
@@ -566,6 +597,10 @@ class HackathonCatalogItem(BaseModel):
         description="IST calendar days until featured round end_date when open.",
     )
     featured_round: HackathonCatalogRound
+    registration_required: bool = False
+    is_registered: Optional[bool] = Field(None, description="Signed-in student only.")
+    is_eligible: Optional[bool] = Field(None, description="Signed-in student only.")
+    not_eligible_reason: Optional[str] = None
 
 
 class SubmissionLimitUpdateRequest(BaseModel):

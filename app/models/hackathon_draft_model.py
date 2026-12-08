@@ -45,6 +45,9 @@ class HackathonDraftUpdateRequest(BaseModel):
     theme_ids: Optional[list[str]] = None
     timeline: Optional[list[dict]] = None
     prizes: Optional[dict] = None
+    # Products step: true opens it to every product, else product_ids.
+    all_products: Optional[bool] = None
+    product_ids: Optional[list[str]] = None
 
     @field_validator(
         "name",
@@ -98,6 +101,8 @@ class HackathonDraftResponse(BaseModel):
     theme_ids: list[str] = Field(default_factory=list)
     timeline: list[dict] = Field(default_factory=list)
     prizes: Optional[dict] = None
+    all_products: bool = True
+    product_ids: list[str] = Field(default_factory=list)
     banner_path: Optional[str] = None
     banner_url: Optional[str] = None
     source_hackathon_id: Optional[str] = None

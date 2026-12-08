@@ -24,6 +24,7 @@ from app.services.hackathon_service import HackathonService
 from app.utils.ids import new_id
 from app.utils.hackathon_round import normalize_max_submissions
 from app.utils.hackathon_schedule import apply_window_times
+from app.utils.hackathon_registration import registration_settings
 from app.utils.hackathon_visibility import normalize_visibility
 from app.utils.time import now_ist_iso
 
@@ -70,6 +71,7 @@ class HackathonDraftService:
         draft_id = new_id()
         now = now_ist_iso()
         source_name = str(source.get("name") or "").strip() or "Hackathon"
+        source_visibility = normalize_visibility(source)
         doc = self._empty_draft_doc(created_by, now)
         doc.update(
             {
@@ -87,6 +89,8 @@ class HackathonDraftService:
                 "theme_ids": list(source.get("theme_ids") or []),
                 "timeline": self._copy_timeline(source.get("timeline") or []),
                 "prizes": source.get("prizes") if isinstance(source.get("prizes"), dict) else None,
+                "all_products": source_visibility["all_products"],
+                "product_ids": source_visibility["product_ids"],
                 "source_hackathon_id": hackathon_id,
                 "source_hackathon_name": source_name,
                 "copied_settings": self._copied_settings(source),
@@ -215,6 +219,8 @@ class HackathonDraftService:
             "theme_ids",
             "timeline",
             "prizes",
+            "all_products",
+            "product_ids",
         ):
             value = getattr(request, field)
             if value is not None:
@@ -274,6 +280,8 @@ class HackathonDraftService:
                 hackathon_url=doc.get("hackathon_url"),
                 prizes=HackathonPrizes(**prizes_data),
                 timeline=[TimelineRound(**item) for item in timeline],
+                all_products=doc.get("all_products") is not False,
+                product_ids=list(doc.get("product_ids") or []),
             )
         except (ValidationError, ValueError, TypeError) as exc:
             raise BadRequestError(str(exc), code="DRAFT_INVALID") from exc
@@ -329,6 +337,8 @@ class HackathonDraftService:
             settings["evaluator_ids"] = list(source.get("evaluator_ids") or [])
         if isinstance(prompts, dict) and prompts:
             settings["video_analysis_prompts"] = prompts
+        if "registration_required" in source:
+            settings.update(registration_settings(source))
         return settings
 
     def _apply_copied_settings(
@@ -341,12 +351,20 @@ class HackathonDraftService:
         hackathon_id = str(hackathon.get("id") or "")
         if not hackathon_id:
             return hackathon
+        visibility = dict(settings.get("visibility") or normalize_visibility({}))
+        # Products come from the wizard, not the copy.
+        published = normalize_visibility(hackathon)
+        visibility["all_products"] = published["all_products"]
+        visibility["product_ids"] = published["product_ids"]
         update: dict[str, Any] = {
-            "visibility": settings.get("visibility") or normalize_visibility({}),
+            "visibility": visibility,
             "max_submissions": normalize_max_submissions(settings.get("max_submissions")),
             "auto_publish_reports": bool(settings.get("auto_publish_reports")),
             "updated_at": now_ist_iso(),
         }
+        for key in ("registration_required", "eligible_university_ids", "eligible_batch_ids"):
+            if key in settings:
+                update[key] = settings[key]
         if "evaluator_ids" in settings:
             update["evaluator_ids"] = list(settings.get("evaluator_ids") or [])
         prompts = settings.get("video_analysis_prompts")

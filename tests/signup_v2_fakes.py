@@ -31,6 +31,18 @@ class FakeFirebase:
         self.store.pop((collection, document_id), None)
         return True
 
+    def get_documents(self, collection, document_ids):
+        return {
+            doc_id: dict(self.store[(collection, doc_id)])
+            for doc_id in document_ids
+            if (collection, doc_id) in self.store
+        }
+
+    def delete_documents(self, collection, document_ids):
+        for doc_id in document_ids:
+            self.store.pop((collection, doc_id), None)
+        return len(document_ids)
+
     def get_collection(self, collection):
         return [
             {"id": doc_id, **data}

@@ -4,13 +4,15 @@ Hackathon registration routes.
     GET  /hackathons/{id}/registration-settings   -> admin: settings + form options
     PUT  /hackathons/{id}/registration-settings   -> admin: save settings
     POST /hackathons/{id}/register                -> student: register (idempotent)
+    DELETE /hackathons/{id}/register              -> student: cancel own registration
     GET  /hackathons/{id}/registrations           -> admin: paginated list
     GET  /hackathons/{id}/registrations/export    -> admin: CSV
+    DELETE /hackathons/{id}/registrations/{uid}   -> admin: remove a registration
 """
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.dependencies import get_hackathon_registration_service
 from app.middleware.auth_middleware import get_admin_user, get_current_user
@@ -87,6 +89,22 @@ async def register_for_hackathon(
     return HackathonRegistrationResponse(**registration)
 
 
+@router.delete("/{hackathon_id}/register", status_code=status.HTTP_204_NO_CONTENT)
+async def cancel_hackathon_registration(
+    hackathon_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    service: HackathonRegistrationService = Depends(get_hackathon_registration_service),
+) -> Response:
+    """
+    Cancel the signed-in student's registration. They can register again later.
+
+    404 ``NOT_REGISTERED``. 409 ``REGISTRATION_IN_USE`` once they enrolled in a
+    round, joined or created a team, or submitted.
+    """
+    await run_sync(service.cancel, hackathon_id, current_user)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get(
     "/{hackathon_id}/registrations",
     response_model=HackathonRegistrationPage,
@@ -135,3 +153,24 @@ async def export_hackathon_registrations(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.delete(
+    "/{hackathon_id}/registrations/{user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def remove_hackathon_registration(
+    hackathon_id: str,
+    user_id: str,
+    admin: CurrentUser = Depends(get_admin_user),
+    service: HackathonRegistrationService = Depends(get_hackathon_registration_service),
+) -> Response:
+    """
+    Remove a student's registration.
+
+    404 ``NOT_REGISTERED``. 409 ``REGISTRATION_IN_USE`` when the student has a
+    round enrollment, a team, or a submission in this hackathon.
+    """
+    _ = admin
+    await run_sync(service.remove, hackathon_id, user_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

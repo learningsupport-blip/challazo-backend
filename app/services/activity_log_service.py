@@ -7,6 +7,7 @@ from the user roster. No extra package: the frontend draws the graphs.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -95,6 +96,13 @@ _OPERATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("*", "/admin/access", "Access", "Opened access"),
 )
 
+# /hackathons/{id}/... paths the prefix table above would label as a hackathon change.
+_REGISTRATION_OPERATIONS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("POST", re.compile(r"^/hackathons/[^/]+/register$"), "Registered for a hackathon"),
+    ("DELETE", re.compile(r"^/hackathons/[^/]+/register$"), "Cancelled a registration"),
+    ("DELETE", re.compile(r"^/hackathons/[^/]+/registrations/[^/]+$"), "Removed a registration"),
+)
+
 _SKIP_PREFIXES = (
     "/health",
     "/docs",
@@ -120,6 +128,9 @@ def describe_operation(method: str, path: str) -> tuple[str, str]:
     """Area and a short sentence for one request."""
     verb = method.upper()
     clean = (path or "").split("?", 1)[0]
+    for rule_method, pattern, label in _REGISTRATION_OPERATIONS:
+        if rule_method == verb and pattern.match(clean):
+            return "Hackathons", label
     for rule_method, prefix, area, label in _OPERATIONS:
         if rule_method not in ("*", verb):
             continue

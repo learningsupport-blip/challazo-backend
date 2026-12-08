@@ -98,8 +98,15 @@ class HackathonRegistrationResponse(BaseModel):
     registered_at: ISTDateTime
 
 
+class HackathonRegistrationListItem(HackathonRegistrationResponse):
+    """Admin list row. Removal is refused while the student has a team or a submission."""
+
+    has_team: bool = False
+    has_submission: bool = False
+
+
 class HackathonRegistrationPage(BaseModel):
-    items: list[HackathonRegistrationResponse]
+    items: list[HackathonRegistrationListItem]
     total: int = Field(..., ge=0)
     page: int = Field(..., ge=1)
     page_size: int = Field(..., ge=1, le=100)

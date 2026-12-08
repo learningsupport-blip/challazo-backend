@@ -12,7 +12,13 @@ import io
 import re
 from typing import Any
 
-from app.exceptions import ForbiddenError, NotEligibleError, NotFoundError, UnprocessableError
+from app.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotEligibleError,
+    NotFoundError,
+    UnprocessableError,
+)
 from app.models.hackathon_registration_model import RegistrationSettingsUpdateRequest
 from app.models.university_model import COLLEGE_TYPE_NIAT
 from app.models.user_model import CurrentUser
@@ -33,6 +39,9 @@ from app.utils.hackathon_visibility import normalize_visibility, student_can_see
 from app.utils.time import now_ist, now_ist_iso
 
 REGISTRATIONS = "hackathon_registrations"
+# TeamService owns these; it imports this module, so the names are repeated here.
+ENROLLMENTS = "hackathon_enrollments"
+SUBMISSIONS = "submissions"
 
 EXPORT_COLUMNS = ("Name", "Email", "Product", "Campus", "Batch", "Registered At")
 
@@ -199,6 +208,60 @@ class HackathonRegistrationService:
         self.firebase.set_document(REGISTRATIONS, doc_id, doc)
         return {"id": doc_id, **doc}
 
+    def cancel(self, hackathon_id: str, user: CurrentUser) -> None:
+        """The student drops their own registration, while they have not taken part yet."""
+        if user.role != "student":
+            raise ForbiddenError("Only students can register", code="STUDENTS_ONLY")
+        self.remove(
+            hackathon_id,
+            user.user_id,
+            in_use_message="You can't cancel after joining a team or submitting.",
+        )
+
+    def remove(
+        self,
+        hackathon_id: str,
+        user_id: str,
+        *,
+        in_use_message: str = (
+            "This student has already joined a team, enrolled, or submitted in this hackathon."
+        ),
+    ) -> None:
+        """Delete one registration. Refused once the student has a team, round or submission."""
+        hackathon = self._require_hackathon(hackathon_id)
+        doc_id = self._doc_id(hackathon["id"], user_id)
+        if not self.firebase.get_document(REGISTRATIONS, doc_id):
+            raise NotFoundError("Not registered for this hackathon", code="NOT_REGISTERED")
+        enrolled, _, submitted = self._participation(hackathon["id"])
+        if user_id in enrolled or user_id in submitted:
+            raise ConflictError(in_use_message, code="REGISTRATION_IN_USE")
+        self.firebase.delete_document(REGISTRATIONS, doc_id)
+
+    def _participation(self, hackathon_id: str) -> tuple[set[str], set[str], set[str]]:
+        """Students with any round enrollment, with a team, and with a submission."""
+        enrolled: set[str] = set()
+        with_team: set[str] = set()
+        team_members: dict[str, set[str]] = {}
+        for row in self.firebase.query_collection(ENROLLMENTS, "hackathon_id", "==", hackathon_id):
+            user_id = str(row.get("user_id") or "")
+            if not user_id:
+                continue
+            enrolled.add(user_id)
+            team_id = str(row.get("team_id") or "").strip()
+            if team_id:
+                with_team.add(user_id)
+                team_members.setdefault(team_id, set()).add(user_id)
+
+        submitted: set[str] = set()
+        for row in self.firebase.query_collection(SUBMISSIONS, "hackathon_id", "==", hackathon_id):
+            student_id = str(row.get("student_id") or "")
+            if student_id:
+                submitted.add(student_id)
+            # A team submission counts for every member, not only the leader who sent it.
+            team_id = str(row.get("hackathon_team_id") or "").strip()
+            submitted |= team_members.get(team_id, set())
+        return enrolled, with_team, submitted
+
     def require_registered(self, hackathon: dict[str, Any], user_id: str) -> None:
         """The one check for teams, enrollment and submissions."""
         if not registration_settings(hackathon)["registration_required"]:
@@ -262,8 +325,14 @@ class HackathonRegistrationService:
         rows = self._filtered(hackathon_id, university_id, batch_id)
         start = (page - 1) * page_size
         end = start + page_size
+        items = rows[start:end]
+        if items:
+            _, with_team, submitted = self._participation(str(items[0]["hackathon_id"]))
+            for row in items:
+                row["has_team"] = row.get("user_id") in with_team
+                row["has_submission"] = row.get("user_id") in submitted
         return {
-            "items": rows[start:end],
+            "items": items,
             "total": len(rows),
             "page": page,
             "page_size": page_size,

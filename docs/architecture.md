@@ -356,6 +356,7 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 | `hackathon_teams` | team id | Round-scoped team + member ids |
 | `team_join_codes` | code | 6-digit codes, ~5 minute TTL |
 | `hackathon_registrations` | `{hackathonId}_{userId}` | One registration per student per hackathon: name, email, product, campus, batch (copied at registration), `registered_at` |
+| `hackathon_registration_counts` | hackathon id | `{count, updated_at}`: registrations for the hackathon, changed only in a transaction |
 | `submissions` | submission id | Student work, scorecard, review, GitHub AI |
 | `analysis` | submission id | Gemini video result (report, checklist, scores) |
 | `themes` | theme id | Problem catalogue |
@@ -427,7 +428,9 @@ Products are picked when the hackathon (or draft) is created and stored in `visi
 
 Hackathon fields: `registration_required`, `eligible_university_ids`, `eligible_batch_ids`. `create_hackathon` writes `true, [], []` unless the request carries them (draft publish does). A document without them (created before this feature) reads as not required, so it behaves as before.
 
-Drafts hold the same three fields (wizard step `who_can_join`, before `review`). Draft `PATCH` and publish run the same campus/batch checks as the settings PUT. A draft saved without them reads as `true, [], []`. Duplicating a hackathon puts the source's settings on the draft, where the admin can edit them.
+Registration limit: `max_registrations` (positive number, or `null` for no limit; missing reads as `null`). The count lives in `hackathon_registration_counts/{hackathonId}`, not on the hackathon document, so other writes to the hackathon cannot overwrite it. Register reads the hackathon (for the limit), the registration doc, and the counter in one Firestore transaction, then writes the registration and `count + 1`, or refuses with `409 REGISTRATIONS_FULL`. Cancel and admin removal delete the doc and write `count - 1` in a transaction. Saving the settings reads the counter in a transaction and refuses a limit below it (`422 MAX_BELOW_CURRENT`). Because each transaction reads what the other writes, Firestore retries one of them when they overlap, so the count cannot pass the limit. A hackathon with registrations but no counter yet starts from a count of its registration docs. Every registration writes the counter, even without a limit, so the count is right if a limit is added later. One counter document takes roughly one sustained write per second; bursts retry, and a very large rush can fail a request after Firestore's retries (the student sees a 500 and can try again).
+
+Drafts hold the same fields, `max_registrations` included (wizard step `who_can_join`, before `review`). An explicit `null` in a draft `PATCH` removes the limit. Draft `PATCH` and publish run the same campus/batch checks as the settings PUT. A draft saved without them reads as `true, [], []`. Duplicating a hackathon puts the source's settings on the draft, where the admin can edit them.
 
 `GET/PUT /hackathons/{id}/registration-settings` (admin, or a custom role with Hackathons) edits them. The GET also returns every product and the NIAT campuses with their batches. The PUT may also send `all_products` / `product_ids`, which update `visibility` (the stored campus rule is kept). Validation (`422`): campuses must be NIAT (`CAMPUS_NOT_NIAT`), batches must exist (`UNKNOWN_BATCH`) and belong to a selected campus, or to any NIAT campus when none is selected (`BATCH_NOT_IN_CAMPUSES`), products as in visibility (`INVALID_PRODUCTS`).
 
@@ -445,7 +448,7 @@ Cancel and remove: `DELETE /hackathons/{id}/register` (the student's own) and `D
 
 While `registration_required` is true, `HackathonRegistrationService.require_registered` is the one check used by `TeamService.enroll_solo`, `create_team`, `join_team`, and `assert_submission_allowed` (both submit routes). It raises `403 REGISTRATION_REQUIRED`. Participation, revert, and join-code refresh are not blocked.
 
-Student `GET /hackathons`, `/hackathons/{id}`, and `/hackathons/catalog` add `is_registered`, `is_eligible`, and `not_eligible_reason`. `GET /hackathons/{id}/registrations` (paginated, newest first, `university_id` / `batch_id` filters) and `/registrations/export` (CSV) are the admin views. Hackathon purge and Reset Database delete the registrations too.
+Student `GET /hackathons`, `/hackathons/{id}`, and `/hackathons/catalog` add `is_registered`, `is_eligible`, and `not_eligible_reason`. `GET /hackathons/{id}/registrations` (paginated, newest first, `university_id` / `batch_id` filters) and `/registrations/export` (CSV) are the admin views. Students also get `registration_full` and `spots_left` (`null` without a limit); the settings GET and the admin list return `registered_count` and `max_registrations`. Hackathon purge and Reset Database delete the registrations and the counter too.
 
 ### 9.2 Enrollment and teams
 

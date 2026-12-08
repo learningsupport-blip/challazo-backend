@@ -68,6 +68,8 @@ class HackathonDraftUpdateRequest(BaseModel):
     registration_required: Optional[bool] = None
     eligible_university_ids: Optional[list[str]] = None
     eligible_batch_ids: Optional[list[str]] = None
+    # Omit to keep the saved limit; null removes it.
+    max_registrations: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("eligible_university_ids", "eligible_batch_ids")
     @classmethod
@@ -137,6 +139,7 @@ class HackathonDraftResponse(BaseModel):
     registration_required: bool = True
     eligible_university_ids: list[str] = Field(default_factory=list)
     eligible_batch_ids: list[str] = Field(default_factory=list)
+    max_registrations: Optional[int] = None
     banner_path: Optional[str] = None
     banner_url: Optional[str] = None
     source_hackathon_id: Optional[str] = None

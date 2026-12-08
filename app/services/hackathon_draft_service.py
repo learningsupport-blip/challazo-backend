@@ -32,7 +32,12 @@ from app.utils.time import now_ist_iso
 
 logger = logging.getLogger(__name__)
 
-REGISTRATION_FIELDS = ("registration_required", "eligible_university_ids", "eligible_batch_ids")
+REGISTRATION_FIELDS = (
+    "registration_required",
+    "eligible_university_ids",
+    "eligible_batch_ids",
+    "max_registrations",
+)
 
 
 class HackathonDraftService:
@@ -243,6 +248,9 @@ class HackathonDraftService:
             value = getattr(request, field)
             if value is not None:
                 update[field] = value
+        # null is a value here: it removes the limit.
+        if "max_registrations" in request.model_fields_set:
+            update["max_registrations"] = request.max_registrations
 
         if request.completed_steps is not None:
             seen: list[str] = []

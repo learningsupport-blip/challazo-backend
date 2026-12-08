@@ -425,7 +425,9 @@ Admin draft  →  POST /hackathons
 
 Products are picked when the hackathon (or draft) is created and stored in `visibility.all_products` / `product_ids`. Registration reads the same fields, so there is one product list.
 
-Hackathon fields: `registration_required`, `eligible_university_ids`, `eligible_batch_ids`. `create_hackathon` writes `true, [], []`. A document without them (created before this feature) reads as not required, so it behaves as before. Duplicating a hackathon copies these settings.
+Hackathon fields: `registration_required`, `eligible_university_ids`, `eligible_batch_ids`. `create_hackathon` writes `true, [], []` unless the request carries them (draft publish does). A document without them (created before this feature) reads as not required, so it behaves as before.
+
+Drafts hold the same three fields (wizard step `who_can_join`, before `review`). Draft `PATCH` and publish run the same campus/batch checks as the settings PUT. A draft saved without them reads as `true, [], []`. Duplicating a hackathon puts the source's settings on the draft, where the admin can edit them.
 
 `GET/PUT /hackathons/{id}/registration-settings` (admin, or a custom role with Hackathons) edits them. The GET also returns every product and the NIAT campuses with their batches. The PUT may also send `all_products` / `product_ids`, which update `visibility` (the stored campus rule is kept). Validation (`422`): campuses must be NIAT (`CAMPUS_NOT_NIAT`), batches must exist (`UNKNOWN_BATCH`) and belong to a selected campus, or to any NIAT campus when none is selected (`BATCH_NOT_IN_CAMPUSES`), products as in visibility (`INVALID_PRODUCTS`).
 

@@ -20,6 +20,7 @@ from app.models.hackathon_model import (
     TimelineRound,
 )
 from app.services.firebase import FirebaseService
+from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.hackathon_service import HackathonService
 from app.utils.ids import new_id
 from app.utils.hackathon_round import normalize_max_submissions
@@ -31,6 +32,8 @@ from app.utils.time import now_ist_iso
 
 logger = logging.getLogger(__name__)
 
+REGISTRATION_FIELDS = ("registration_required", "eligible_university_ids", "eligible_batch_ids")
+
 
 class HackathonDraftService:
     collection = "hackathon_drafts"
@@ -39,9 +42,13 @@ class HackathonDraftService:
         self,
         firebase: FirebaseService | None = None,
         hackathon_service: HackathonService | None = None,
+        registrations: HackathonRegistrationService | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.hackathon_service = hackathon_service or HackathonService(firebase=self.firebase)
+        self.registrations = registrations or HackathonRegistrationService(
+            firebase=self.firebase, hackathon_service=self.hackathon_service
+        )
 
     def create_draft(
         self,
@@ -53,6 +60,7 @@ class HackathonDraftService:
         doc = self._empty_draft_doc(created_by, now)
         if request:
             doc.update(self._extract_updates(request))
+            self._check_registration(doc)
         self.firebase.set_document(self.collection, draft_id, doc)
         return self._to_response(draft_id, doc)
 
@@ -96,6 +104,8 @@ class HackathonDraftService:
                 "copied_settings": self._copied_settings(source),
             }
         )
+        if "registration_required" in source:
+            doc.update(registration_settings(source))
         banner_path = self._copy_banner(draft_id, source.get("banner_path"))
         if banner_path:
             doc["banner_path"] = banner_path
@@ -141,6 +151,8 @@ class HackathonDraftService:
             raise NotFoundError("Draft not found", code="DRAFT_NOT_FOUND")
 
         update = self._extract_updates(request)
+        if any(field in update for field in REGISTRATION_FIELDS):
+            self._check_registration({**existing, **update})
         if banner is not None:
             previous = existing.get("banner_path")
             update["banner_path"] = self._upload_draft_banner(draft_id, banner)
@@ -161,6 +173,8 @@ class HackathonDraftService:
             raise NotFoundError("Draft not found", code="DRAFT_NOT_FOUND")
 
         payload = self._build_create_request(doc)
+        # Campuses or batches may have changed since the draft was saved.
+        self._check_registration(doc)
         banner_bytes = self._read_banner_bytes(doc.get("banner_path"))
         hackathon = self.hackathon_service.create_hackathon(
             request=payload,
@@ -221,6 +235,7 @@ class HackathonDraftService:
             "prizes",
             "all_products",
             "product_ids",
+            *REGISTRATION_FIELDS,
         ):
             value = getattr(request, field)
             if value is not None:
@@ -282,9 +297,30 @@ class HackathonDraftService:
                 timeline=[TimelineRound(**item) for item in timeline],
                 all_products=doc.get("all_products") is not False,
                 product_ids=list(doc.get("product_ids") or []),
+                **self._registration(doc),
             )
         except (ValidationError, ValueError, TypeError) as exc:
             raise BadRequestError(str(exc), code="DRAFT_INVALID") from exc
+
+    @staticmethod
+    def _registration(doc: dict[str, Any]) -> dict[str, Any]:
+        """
+        Registration settings of a draft. Drafts saved before the who-can-join
+        step have none: copies fall back to what was copied from the source,
+        others to the new-hackathon default (required, open to everyone).
+        """
+        settings: dict[str, Any] = {"registration_required": True}
+        copied = doc.get("copied_settings")
+        if isinstance(copied, dict) and "registration_required" in copied:
+            settings = registration_settings(copied)
+        settings.update({key: doc[key] for key in REGISTRATION_FIELDS if key in doc})
+        return registration_settings(settings)
+
+    def _check_registration(self, doc: dict[str, Any]) -> None:
+        settings = self._registration(doc)
+        self.registrations.check_campuses(
+            settings["eligible_university_ids"], settings["eligible_batch_ids"]
+        )
 
     @staticmethod
     def _copy_name(name: str) -> str:
@@ -337,8 +373,6 @@ class HackathonDraftService:
             settings["evaluator_ids"] = list(source.get("evaluator_ids") or [])
         if isinstance(prompts, dict) and prompts:
             settings["video_analysis_prompts"] = prompts
-        if "registration_required" in source:
-            settings.update(registration_settings(source))
         return settings
 
     def _apply_copied_settings(
@@ -362,9 +396,6 @@ class HackathonDraftService:
             "auto_publish_reports": bool(settings.get("auto_publish_reports")),
             "updated_at": now_ist_iso(),
         }
-        for key in ("registration_required", "eligible_university_ids", "eligible_batch_ids"):
-            if key in settings:
-                update[key] = settings[key]
         if "evaluator_ids" in settings:
             update["evaluator_ids"] = list(settings.get("evaluator_ids") or [])
         prompts = settings.get("video_analysis_prompts")
@@ -412,6 +443,7 @@ class HackathonDraftService:
         data.setdefault("completed_steps", [])
         data.setdefault("theme_ids", [])
         data.setdefault("timeline", [])
+        data.update(self._registration(doc))
         apply_window_times(data)
         rounds: list[Any] = []
         for round_ in data.get("timeline") or []:

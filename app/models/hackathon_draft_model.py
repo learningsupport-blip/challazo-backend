@@ -15,7 +15,9 @@ from app.utils.hackathon_schedule import (
 )
 from app.utils.time import ISTDateTime
 
-DraftStep = Literal["basics", "guidelines", "themes", "timeline", "prizes", "banner", "review"]
+DraftStep = Literal[
+    "basics", "guidelines", "themes", "timeline", "prizes", "banner", "who_can_join", "review"
+]
 
 DRAFT_STEPS: tuple[DraftStep, ...] = (
     "basics",
@@ -24,8 +26,20 @@ DRAFT_STEPS: tuple[DraftStep, ...] = (
     "timeline",
     "prizes",
     "banner",
+    "who_can_join",
     "review",
 )
+
+
+def _dedupe(value: Optional[list[str]]) -> Optional[list[str]]:
+    if value is None:
+        return None
+    out: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
 
 
 class HackathonDraftUpdateRequest(BaseModel):
@@ -48,6 +62,15 @@ class HackathonDraftUpdateRequest(BaseModel):
     # Products step: true opens it to every product, else product_ids.
     all_products: Optional[bool] = None
     product_ids: Optional[list[str]] = None
+    # Who can join step: same rules as PUT /hackathons/{id}/registration-settings.
+    registration_required: Optional[bool] = None
+    eligible_university_ids: Optional[list[str]] = None
+    eligible_batch_ids: Optional[list[str]] = None
+
+    @field_validator("eligible_university_ids", "eligible_batch_ids")
+    @classmethod
+    def dedupe_ids(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        return _dedupe(value)
 
     @field_validator(
         "name",
@@ -103,6 +126,9 @@ class HackathonDraftResponse(BaseModel):
     prizes: Optional[dict] = None
     all_products: bool = True
     product_ids: list[str] = Field(default_factory=list)
+    registration_required: bool = True
+    eligible_university_ids: list[str] = Field(default_factory=list)
+    eligible_batch_ids: list[str] = Field(default_factory=list)
     banner_path: Optional[str] = None
     banner_url: Optional[str] = None
     source_hackathon_id: Optional[str] = None

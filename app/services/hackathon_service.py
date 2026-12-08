@@ -120,9 +120,9 @@ class HackathonService:
                 "product_ids": product_ids,
             },
             # New hackathons need registration. Older ones have no field (= not required).
-            "registration_required": True,
-            "eligible_university_ids": [],
-            "eligible_batch_ids": [],
+            "registration_required": request.registration_required,
+            "eligible_university_ids": request.eligible_university_ids,
+            "eligible_batch_ids": request.eligible_batch_ids,
             # Snapshot of approved evaluators at creation. Settings can narrow it.
             "evaluator_ids": self._approved_evaluator_ids(),
         }

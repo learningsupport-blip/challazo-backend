@@ -98,7 +98,7 @@ class HackathonRegistrationService:
         self, hackathon_id: str, request: RegistrationSettingsUpdateRequest
     ) -> dict[str, Any]:
         hackathon = self._require_hackathon(hackathon_id)
-        self._check_campuses(request.eligible_university_ids, request.eligible_batch_ids)
+        self.check_campuses(request.eligible_university_ids, request.eligible_batch_ids)
 
         update: dict[str, Any] = {
             "registration_required": request.registration_required,
@@ -130,7 +130,8 @@ class HackathonRegistrationService:
         self.firebase.update_document(self.hackathon_service.collection, hackathon["id"], update)
         return self.get_settings(hackathon["id"])
 
-    def _check_campuses(self, university_ids: list[str], batch_ids: list[str]) -> None:
+    def check_campuses(self, university_ids: list[str], batch_ids: list[str]) -> None:
+        """422 unless every campus is NIAT and every batch is in the selected campuses."""
         catalogue = UniversityService(firebase=self.firebase)
         niat = {
             uni["id"]

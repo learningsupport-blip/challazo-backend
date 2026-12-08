@@ -101,10 +101,6 @@ def build_app_container() -> AppContainer:
         theme_service=theme_service,
         storage_client=storage_client,
     )
-    hackathon_draft_service = HackathonDraftService(
-        firebase=firebase,
-        hackathon_service=hackathon_service,
-    )
     leaderboard_service = LeaderboardService(
         firebase=firebase,
         hackathon_service=hackathon_service,
@@ -114,6 +110,11 @@ def build_app_container() -> AppContainer:
         firebase=firebase,
         hackathon_service=hackathon_service,
         user_service=user_service,
+    )
+    hackathon_draft_service = HackathonDraftService(
+        firebase=firebase,
+        hackathon_service=hackathon_service,
+        registrations=hackathon_registration_service,
     )
     team_service = TeamService(
         firebase=firebase,

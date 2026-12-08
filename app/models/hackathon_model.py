@@ -265,13 +265,17 @@ class HackathonCreateRequest(BaseModel):
         default_factory=list,
         description="Products that can see and register when all_products is false.",
     )
+    # Set by draft publish; the create form keeps the defaults.
+    registration_required: bool = True
+    eligible_university_ids: list[str] = Field(default_factory=list)
+    eligible_batch_ids: list[str] = Field(default_factory=list)
 
     @field_validator("name", "description", "guidelines", "evaluator_guidelines", mode="before")
     @classmethod
     def normalize_required_text(cls, value: str) -> str:
         return strip_required(value)
 
-    @field_validator("product_ids")
+    @field_validator("product_ids", "eligible_university_ids", "eligible_batch_ids")
     @classmethod
     def dedupe_product_ids(cls, value: list[str]) -> list[str]:
         out: list[str] = []

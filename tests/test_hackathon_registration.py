@@ -451,6 +451,156 @@ def test_draft_products_reach_the_published_hackathon():
     assert stored["registration_required"] is True
 
 
+def _drafts(firebase, hackathons, service):
+    from app.services.hackathon_draft_service import HackathonDraftService
+
+    return HackathonDraftService(
+        firebase=firebase, hackathon_service=hackathons, registrations=service
+    )
+
+
+def _complete_draft(**fields):
+    from app.models.hackathon_draft_model import HackathonDraftUpdateRequest
+
+    return HackathonDraftUpdateRequest(
+        name="Draft Week",
+        description="d",
+        start_date="2026-01-01",
+        end_date="2026-12-31",
+        guidelines="g",
+        evaluator_guidelines="e",
+        theme_ids=["theme-1"],
+        prizes={"winner": "A", "first_runner_up": "B", "second_runner_up": "C"},
+        timeline=[{"title": "R1", "start_date": "2026-01-01", "end_date": "2026-12-31"}],
+        **fields,
+    )
+
+
+def test_draft_saves_reloads_and_publishes_registration_settings():
+    from app.models.hackathon_draft_model import HackathonDraftUpdateRequest
+
+    firebase, _, hackathons, service = _world()
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.create_draft("admin-1", _complete_draft())
+    assert draft["registration_required"] is True
+    assert draft["eligible_university_ids"] == []
+
+    drafts.update_draft(
+        draft["id"],
+        HackathonDraftUpdateRequest(
+            current_step="who_can_join",
+            completed_steps=["basics", "who_can_join"],
+            registration_required=False,
+            eligible_university_ids=["uni-niat", "uni-niat"],
+            eligible_batch_ids=["batch-2"],
+        ),
+    )
+    reloaded = drafts.get_draft(draft["id"])
+    assert reloaded["current_step"] == "who_can_join"
+    assert reloaded["completed_steps"] == ["basics", "who_can_join"]
+    assert reloaded["registration_required"] is False
+    assert reloaded["eligible_university_ids"] == ["uni-niat"]
+    assert reloaded["eligible_batch_ids"] == ["batch-2"]
+
+    published = drafts.publish_draft(draft["id"], "admin-1")
+    stored = firebase.get_document("hackathons", published["id"])
+    assert stored["registration_required"] is False
+    assert stored["eligible_university_ids"] == ["uni-niat"]
+    assert stored["eligible_batch_ids"] == ["batch-2"]
+
+
+@pytest.mark.parametrize(
+    "fields, code",
+    [
+        (
+            {"eligible_university_ids": ["uni-niat"], "eligible_batch_ids": ["batch-3"]},
+            "BATCH_NOT_IN_CAMPUSES",
+        ),
+        ({"eligible_batch_ids": ["nope"]}, "UNKNOWN_BATCH"),
+        ({"eligible_university_ids": ["uni-other"]}, "CAMPUS_NOT_NIAT"),
+    ],
+)
+def test_draft_patch_rejects_bad_campuses(fields, code):
+    from app.models.hackathon_draft_model import HackathonDraftUpdateRequest
+
+    firebase, _, hackathons, service = _world()
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.create_draft("admin-1", _complete_draft())
+    with pytest.raises(UnprocessableError) as exc:
+        drafts.update_draft(draft["id"], HackathonDraftUpdateRequest(**fields))
+    assert exc.value.code == code
+    assert drafts.get_draft(draft["id"])["eligible_batch_ids"] == []
+
+
+def test_draft_patch_checks_batches_against_saved_campuses():
+    from app.models.hackathon_draft_model import HackathonDraftUpdateRequest
+
+    firebase, _, hackathons, service = _world()
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.create_draft("admin-1", _complete_draft(eligible_university_ids=["uni-niat"]))
+    with pytest.raises(UnprocessableError) as exc:
+        drafts.update_draft(
+            draft["id"], HackathonDraftUpdateRequest(eligible_batch_ids=["batch-3"])
+        )
+    assert exc.value.code == "BATCH_NOT_IN_CAMPUSES"
+
+
+def test_old_draft_without_registration_fields_uses_defaults():
+    firebase, _, hackathons, service = _world()
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.create_draft("admin-1", _complete_draft())
+    stored = firebase.get_document("hackathon_drafts", draft["id"])
+    for key in ("registration_required", "eligible_university_ids", "eligible_batch_ids"):
+        stored.pop(key, None)
+    firebase.set_document("hackathon_drafts", draft["id"], stored)
+
+    reloaded = drafts.get_draft(draft["id"])
+    assert reloaded["registration_required"] is True
+    assert reloaded["eligible_university_ids"] == []
+    assert reloaded["eligible_batch_ids"] == []
+    published = drafts.publish_draft(draft["id"], "admin-1")
+    assert firebase.get_document("hackathons", published["id"])["registration_required"] is True
+
+
+def test_duplicate_draft_carries_registration_settings_and_edits_win():
+    from app.models.hackathon_draft_model import HackathonDraftUpdateRequest
+
+    firebase, _, hackathons, service = _world()
+    source = _create(hackathons)
+    service.save_settings(
+        source["id"],
+        _settings(eligible_university_ids=["uni-niat-2"], eligible_batch_ids=["batch-3"]),
+    )
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.duplicate_hackathon(source["id"], "admin-1")
+    assert draft["eligible_university_ids"] == ["uni-niat-2"]
+    assert "who_can_join" in draft["completed_steps"]
+
+    drafts.update_draft(
+        draft["id"],
+        HackathonDraftUpdateRequest(
+            eligible_university_ids=["uni-niat"],
+            eligible_batch_ids=[],
+            timeline=[{"title": "R1", "start_date": "2026-01-01", "end_date": "2026-12-31"}],
+        ),
+    )
+    published = drafts.publish_draft(draft["id"], "admin-1")
+    stored = firebase.get_document("hackathons", published["id"])
+    assert stored["eligible_university_ids"] == ["uni-niat"]
+    assert stored["eligible_batch_ids"] == []
+
+
+def test_publish_rechecks_campuses():
+    firebase, _, hackathons, service = _world()
+    drafts = _drafts(firebase, hackathons, service)
+    draft = drafts.create_draft("admin-1", _complete_draft(eligible_batch_ids=["batch-3"]))
+    firebase.delete_document("batches", "batch-3")
+    with pytest.raises(UnprocessableError) as exc:
+        drafts.publish_draft(draft["id"], "admin-1")
+    assert exc.value.code == "UNKNOWN_BATCH"
+    assert firebase.get_document("hackathon_drafts", draft["id"]) is not None
+
+
 # --- routes ---
 
 

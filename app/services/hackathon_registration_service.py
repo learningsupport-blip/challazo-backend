@@ -232,10 +232,22 @@ class HackathonRegistrationService:
         doc_id = self._doc_id(hackathon["id"], user_id)
         if not self.firebase.get_document(REGISTRATIONS, doc_id):
             raise NotFoundError("Not registered for this hackathon", code="NOT_REGISTERED")
-        enrolled, _, submitted = self._participation(hackathon["id"])
-        if user_id in enrolled or user_id in submitted:
+        flags = self._usage(user_id, *self._participation(hackathon["id"]))
+        if not flags["can_remove"]:
             raise ConflictError(in_use_message, code="REGISTRATION_IN_USE")
         self.firebase.delete_document(REGISTRATIONS, doc_id)
+
+    @staticmethod
+    def _usage(
+        user_id: str, enrolled: set[str], with_team: set[str], submitted: set[str]
+    ) -> dict[str, bool]:
+        """List flags and the remove/cancel rule, from one place so they always agree."""
+        flags = {
+            "has_team": user_id in with_team,
+            "has_enrollment": user_id in enrolled,
+            "has_submission": user_id in submitted,
+        }
+        return {**flags, "can_remove": not any(flags.values())}
 
     def _participation(self, hackathon_id: str) -> tuple[set[str], set[str], set[str]]:
         """Students with any round enrollment, with a team, and with a submission."""
@@ -327,10 +339,9 @@ class HackathonRegistrationService:
         end = start + page_size
         items = rows[start:end]
         if items:
-            _, with_team, submitted = self._participation(str(items[0]["hackathon_id"]))
+            participation = self._participation(str(items[0]["hackathon_id"]))
             for row in items:
-                row["has_team"] = row.get("user_id") in with_team
-                row["has_submission"] = row.get("user_id") in submitted
+                row.update(self._usage(str(row.get("user_id") or ""), *participation))
         return {
             "items": items,
             "total": len(rows),

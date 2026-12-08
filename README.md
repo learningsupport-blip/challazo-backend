@@ -242,7 +242,7 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 | `GET`/`PUT` | `/hackathons/{id}/registration-settings` | admin | `registration_required`, eligible campuses and batches, products; GET also returns the form options |
 | `POST` | `/hackathons/{id}/register` | student | Register for the hackathon (calling again returns the same registration) |
 | `DELETE` | `/hackathons/{id}/register` | student | Cancel own registration (`204`). Refused once enrolled, in a team, or submitted |
-| `GET` | `/hackathons/{id}/registrations` | admin | Registered students, newest first. `page`, `page_size`, `university_id`, `batch_id`. Rows carry `has_team` and `has_submission` |
+| `GET` | `/hackathons/{id}/registrations` | admin | Registered students, newest first. `page`, `page_size`, `university_id`, `batch_id`. Rows carry `has_team`, `has_enrollment`, `has_submission`, and `can_remove` |
 | `GET` | `/hackathons/{id}/registrations/export` | admin | Same rows as CSV: Name, Email, Product, Campus, Batch, Registered At |
 | `DELETE` | `/hackathons/{id}/registrations/{user_id}` | admin | Remove a student's registration (`204`), same refusal rule |
 | `GET`/`PUT` | `/hackathons/{id}/submission-limit` | admin | 1, 2, or 3 submissions per round |

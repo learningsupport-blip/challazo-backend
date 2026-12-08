@@ -98,22 +98,39 @@ def test_admin_remove_refused_when_in_use():
     _in_use(lambda: registrations.remove("hack-1", "lead"))
 
 
-def test_list_rows_carry_team_and_submission_flags():
+FLAGS = ("has_team", "has_enrollment", "has_submission", "can_remove")
+
+
+def test_list_rows_carry_usage_flags_that_match_remove():
     teams, registrations, _ = _setup(registration_required=True)
-    for uid in ("solo", "lead", "mate"):
+    for uid in ("solo", "lead", "mate", "idle", "paper"):
         registrations.register("hack-1", _user(uid))
-    registrations.register("hack-1", _user("idle"))
     teams.enroll_solo("hack-1", 0, _user("solo"))
     created = teams.create_team("hack-1", 1, _user("lead"), "Alpha")
     teams.join_team("hack-1", 1, _user("mate"), created.join_code.code)
     # The leader submits for the team; the member counts as submitted too.
     _submission(registrations.firebase, "sub-1", "lead", team_id=created.team.id)
+    # A submission with no enrollment (older data) still blocks removal.
+    _submission(registrations.firebase, "sub-2", "paper")
 
     rows = {row["user_id"]: row for row in registrations.list_registrations("hack-1")["items"]}
-    assert (rows["solo"]["has_team"], rows["solo"]["has_submission"]) == (False, False)
-    assert (rows["lead"]["has_team"], rows["lead"]["has_submission"]) == (True, True)
-    assert (rows["mate"]["has_team"], rows["mate"]["has_submission"]) == (True, True)
-    assert (rows["idle"]["has_team"], rows["idle"]["has_submission"]) == (False, False)
+    flags = {uid: tuple(row[key] for key in FLAGS) for uid, row in rows.items()}
+    assert flags == {
+        "solo": (False, True, False, False),
+        "lead": (True, True, True, False),
+        "mate": (True, True, True, False),
+        "idle": (False, False, False, True),
+        "paper": (False, False, True, False),
+    }
+
+    # The remove endpoint gives the same answer for every row.
+    for uid, row in rows.items():
+        if row["can_remove"]:
+            registrations.remove("hack-1", uid)
+        else:
+            _in_use(lambda: registrations.remove("hack-1", uid))
+    left = {row["user_id"] for row in registrations.list_registrations("hack-1")["items"]}
+    assert left == {"solo", "lead", "mate", "paper"}
 
 
 def _client(service, user, *, admin=None):
@@ -141,7 +158,15 @@ def test_routes_cancel_remove_and_list():
         assert missing.json()["detail"]["code"] == "NOT_REGISTERED"
 
         listed = client.get("/hackathons/hack-1/registrations").json()
-        assert [(row["user_id"], row["has_team"]) for row in listed["items"]] == [("lead", True)]
+        assert [{key: row[key] for key in ("user_id", *FLAGS)} for row in listed["items"]] == [
+            {
+                "user_id": "lead",
+                "has_team": True,
+                "has_enrollment": True,
+                "has_submission": False,
+                "can_remove": False,
+            }
+        ]
 
         blocked = client.delete("/hackathons/hack-1/registrations/lead")
         assert blocked.status_code == 409

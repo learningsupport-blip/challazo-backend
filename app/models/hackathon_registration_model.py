@@ -99,10 +99,12 @@ class HackathonRegistrationResponse(BaseModel):
 
 
 class HackathonRegistrationListItem(HackathonRegistrationResponse):
-    """Admin list row. Removal is refused while the student has a team or a submission."""
+    """Admin list row. ``can_remove`` is the same rule the remove endpoint applies."""
 
     has_team: bool = False
+    has_enrollment: bool = False
     has_submission: bool = False
+    can_remove: bool = True
 
 
 class HackathonRegistrationPage(BaseModel):

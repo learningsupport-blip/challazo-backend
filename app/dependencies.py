@@ -30,6 +30,7 @@ from app.services.metric_scoring_service import MetricScoringService
 from app.services.product_service import ProductService
 from app.services.registration_service import RegistrationService
 from app.services.submission_service import SubmissionService
+from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.team_service import TeamService
 from app.services.theme_service import ThemeService
 from app.services.university_service import UniversityService
@@ -64,6 +65,7 @@ class AppContainer:
     hackathon_draft_service: HackathonDraftService
     leaderboard_service: LeaderboardService
     team_service: TeamService
+    hackathon_registration_service: HackathonRegistrationService
     registration_service: RegistrationService
     submission_service: SubmissionService
     evaluation_job_service: EvaluationJobService
@@ -108,10 +110,16 @@ def build_app_container() -> AppContainer:
         hackathon_service=hackathon_service,
         user_service=user_service,
     )
+    hackathon_registration_service = HackathonRegistrationService(
+        firebase=firebase,
+        hackathon_service=hackathon_service,
+        user_service=user_service,
+    )
     team_service = TeamService(
         firebase=firebase,
         hackathon_service=hackathon_service,
         user_service=user_service,
+        registrations=hackathon_registration_service,
     )
     registration_service = RegistrationService(
         firebase=firebase,
@@ -157,6 +165,7 @@ def build_app_container() -> AppContainer:
         hackathon_draft_service=hackathon_draft_service,
         leaderboard_service=leaderboard_service,
         team_service=team_service,
+        hackathon_registration_service=hackathon_registration_service,
         registration_service=registration_service,
         submission_service=submission_service,
         evaluation_job_service=evaluation_job_service,
@@ -235,6 +244,10 @@ def get_leaderboard_service(request: Request) -> LeaderboardService:
 
 def get_team_service(request: Request) -> TeamService:
     return get_container(request).team_service
+
+
+def get_hackathon_registration_service(request: Request) -> HackathonRegistrationService:
+    return get_container(request).hackathon_registration_service
 
 
 def get_registration_service(request: Request) -> RegistrationService:

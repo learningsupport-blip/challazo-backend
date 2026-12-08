@@ -89,12 +89,14 @@ from app.models.user_model import CurrentUser
 from app.dependencies import (
     get_evaluation_prompt_service,
     get_hackathon_draft_service,
+    get_hackathon_registration_service,
     get_hackathon_service,
     get_leaderboard_service,
     get_submission_service,
 )
 from app.services.evaluation_prompt_service import EvaluationPromptService
 from app.services.hackathon_draft_service import HackathonDraftService
+from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.hackathon_service import HackathonService
 from app.services.leaderboard_service import LeaderboardService
 from app.services.submission_service import SubmissionService
@@ -385,18 +387,31 @@ async def create_hackathon(
         max_length=2000,
         description="Official hackathon website URL (shown on student dashboard)",
     ),
+    all_products: str
+    | None = Form(
+        None,
+        description="true (default) opens it to every product; false uses product_ids",
+    ),
+    product_ids: str
+    | None = Form(
+        None,
+        description='JSON array of product ids, e.g. ["id1"]. Used when all_products is false.',
+    ),
     admin: CurrentUser = Depends(get_admin_user),
     service: HackathonService = Depends(get_hackathon_service),
 ) -> HackathonResponse:
     """
     Create a hackathon. Admin only.
 
-    ``prizes``, ``theme_ids``, and ``timeline`` are sent as JSON strings within
-    the multipart form; ``banner`` and ``hackathon_url`` are optional.
+    ``prizes``, ``theme_ids``, ``timeline`` and ``product_ids`` are sent as JSON
+    strings within the multipart form; ``banner`` and ``hackathon_url`` are
+    optional. New hackathons require registration (see registration-settings).
     """
     prizes_data = _parse_json_field(prizes, "prizes", {})
     theme_ids_data = _parse_json_field(theme_ids, "theme_ids", [])
     timeline_data = _parse_json_field(timeline, "timeline", [])
+    product_ids_data = _parse_json_field(product_ids, "product_ids", [])
+    all_products_flag = _parse_form_bool(all_products, field_name="all_products")
 
     try:
         payload = HackathonCreateRequest(
@@ -412,6 +427,8 @@ async def create_hackathon(
             hackathon_url=hackathon_url,
             prizes=HackathonPrizes(**prizes_data),
             timeline=[TimelineRound(**item) for item in timeline_data],
+            all_products=all_products_flag,
+            product_ids=product_ids_data,
         )
     except (ValidationError, ValueError, TypeError) as e:
         raise HTTPException(
@@ -447,12 +464,24 @@ async def create_hackathon(
 async def list_hackathons(
     current_user: CurrentUser = Depends(get_current_user),
     service: HackathonService = Depends(get_hackathon_service),
+    registrations: HackathonRegistrationService = Depends(get_hackathon_registration_service),
 ) -> list[HackathonResponse]:
-    """List hackathons. Students only receive ones open to their product (and campus, for NIAT)."""
+    """
+    List hackathons. Students only receive ones open to their product (and campus, for NIAT).
+
+    For a student each item also has ``is_registered``, ``is_eligible`` and
+    ``not_eligible_reason``.
+    """
     hackathons = await run_sync(service.list_hackathons)
-    if current_user.role == "student":
-        hackathons = [item for item in hackathons if visible_to_viewer(item, current_user)]
-    return [await _to_response(service, item, current_user=current_user) for item in hackathons]
+    if current_user.role != "student":
+        return [await _to_response(service, item, current_user=current_user) for item in hackathons]
+    hackathons = [item for item in hackathons if visible_to_viewer(item, current_user)]
+    statuses = await run_sync(registrations.statuses_for_student, current_user, hackathons)
+    items = []
+    for item in hackathons:
+        response = await _to_response(service, item, current_user=current_user)
+        items.append(response.model_copy(update=statuses.get(item["id"], {})))
+    return items
 
 
 @router.get("/catalog", response_model=list[HackathonCatalogItem])
@@ -462,6 +491,7 @@ async def list_hackathon_catalog(
         description="When false, omit hackathons whose featured round has ended.",
     ),
     service: HackathonService = Depends(get_hackathon_service),
+    registrations: HackathonRegistrationService = Depends(get_hackathon_registration_service),
     viewer: CurrentUser | None = Depends(get_optional_current_user),
 ) -> list[HackathonCatalogItem]:
     """
@@ -469,13 +499,22 @@ async def list_hackathon_catalog(
     badges: Open, Closing soon, Upcoming, Closed, Solo, Team.
 
     Public when nobody is signed in: only hackathons opened to every university
-    and batch. A signed-in student also sees hackathons for their campus.
+    and batch. A signed-in student also sees hackathons for their campus, with
+    ``is_registered``, ``is_eligible`` and ``not_eligible_reason`` on each card.
     """
     items = await run_sync(
         service.list_hackathon_catalog,
         include_closed=include_closed,
         viewer=viewer,
     )
+    if viewer is not None and viewer.role == "student" and items:
+        statuses = await run_sync(
+            registrations.statuses_for_hackathon_ids,
+            viewer,
+            [str(item["id"]) for item in items],
+        )
+        for item in items:
+            item.update(statuses.get(str(item["id"]), {}))
     return [HackathonCatalogItem(**item) for item in items]
 
 
@@ -858,15 +897,20 @@ async def get_hackathon(
     hackathon_id: str,
     current_user: CurrentUser = Depends(get_current_user),
     service: HackathonService = Depends(get_hackathon_service),
+    registrations: HackathonRegistrationService = Depends(get_hackathon_registration_service),
 ) -> HackathonResponse:
-    """Get a single hackathon by id (includes resolved ``themes``)."""
+    """Get a single hackathon by id (includes resolved ``themes``, and registration for students)."""
     hackathon = await run_sync(service.get_hackathon, hackathon_id)
     if not hackathon or not visible_to_viewer(hackathon, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Hackathon not found",
         )
-    return await _to_response(service, hackathon, current_user=current_user)
+    response = await _to_response(service, hackathon, current_user=current_user)
+    if current_user.role != "student":
+        return response
+    statuses = await run_sync(registrations.statuses_for_student, current_user, [hackathon])
+    return response.model_copy(update=statuses.get(hackathon["id"], {}))
 
 
 @router.post(

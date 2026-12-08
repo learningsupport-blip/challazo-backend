@@ -239,6 +239,10 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 | `GET` | `/hackathons/{id}/themes` | signed in | Themes for the submission form |
 | `GET`/`PUT` | `/hackathons/{id}/evaluators` | admin | Roster allowed on the assign dropdown |
 | `GET`/`PUT` | `/hackathons/{id}/visibility` | admin | Products, then campuses (universities) and batches, that can see it |
+| `GET`/`PUT` | `/hackathons/{id}/registration-settings` | admin | `registration_required`, eligible campuses and batches, products; GET also returns the form options |
+| `POST` | `/hackathons/{id}/register` | student | Register for the hackathon (calling again returns the same registration) |
+| `GET` | `/hackathons/{id}/registrations` | admin | Registered students, newest first. `page`, `page_size`, `university_id`, `batch_id` |
+| `GET` | `/hackathons/{id}/registrations/export` | admin | Same rows as CSV: Name, Email, Product, Campus, Batch, Registered At |
 | `GET`/`PUT` | `/hackathons/{id}/submission-limit` | admin | 1, 2, or 3 submissions per round |
 | `GET`/`PUT` | `/hackathons/{id}/report-publishing` | admin | Auto-publish approved reports |
 | `GET`/`PUT`/`DELETE` | `/hackathons/{id}/video-analysis-prompts` | admin | Hackathon prompt overrides |
@@ -253,6 +257,10 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 Round index is 0-based. Publish is rejected after the round's end minute in IST. Students see a round only after it is published. Submissions are open from `start_time` through `end_time` (missing times are 00:00 and 23:59).
 
 Visibility order for a student: the product rule first (`all_products`, or the student's `product_id` in `product_ids`). Only NIAT-product students are then checked against the campus and batch rule. A hackathon saved before the product fields existed keeps the old campus and batch check for every student until visibility is saved again.
+
+Products are chosen when the hackathon is created: `all_products` (form bool, default true) and `product_ids` (JSON array) on `POST /hackathons`, or the same two fields on a draft. They are stored in `visibility`, so there is one product list.
+
+Registration: a hackathon created now has `registration_required: true`. Older hackathons have no field and behave as before. While it is required, a student who has not called `POST /hackathons/{id}/register` gets `403 REGISTRATION_REQUIRED` from solo enroll, create team, join team, and both submit routes. Eligibility for registering: the student's product must be listed (or `all_products`); a NIAT student must also be on one of `eligible_university_ids` and `eligible_batch_ids` when those lists are set. Academy and General students skip the campus and batch lists. A refusal is `403 {"detail": {"code": "NOT_ELIGIBLE", "reason": "PRODUCT_NOT_ELIGIBLE" | "CAMPUS_NOT_ELIGIBLE" | "BATCH_NOT_ELIGIBLE", "message": ...}}`. Saving a batch outside the selected campuses, or a campus that is not NIAT, is `422`. For a signed-in student, `GET /hackathons`, `GET /hackathons/{id}`, and `GET /hackathons/catalog` add `is_registered`, `is_eligible`, and `not_eligible_reason`; everyone gets `registration_required`.
 
 Leaderboard rank uses `final_score` on submissions whose `review_status` is `approved`. Students on a hackathon they cannot see receive `404`.
 

@@ -355,11 +355,15 @@ def test_student_statuses():
         "is_registered": True,
         "is_eligible": True,
         "not_eligible_reason": None,
+        "registration_full": False,
+        "spots_left": None,
     }
     assert statuses[narrow] == {
         "is_registered": False,
         "is_eligible": False,
         "not_eligible_reason": "CAMPUS_NOT_ELIGIBLE",
+        "registration_full": False,
+        "spots_left": None,
     }
 
 

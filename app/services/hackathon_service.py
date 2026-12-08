@@ -124,6 +124,7 @@ class HackathonService:
             "registration_required": request.registration_required,
             "eligible_university_ids": request.eligible_university_ids,
             "eligible_batch_ids": request.eligible_batch_ids,
+            "max_registrations": request.max_registrations,
             # Snapshot of approved evaluators at creation. Settings can narrow it.
             "evaluator_ids": self._approved_evaluator_ids(),
         }
@@ -663,6 +664,7 @@ class HackathonService:
             "github_jobs": self.firebase.delete_documents("github_analysis_jobs", job_ids),
             "hackathon": 1,
         }
+        self.firebase.delete_document("hackathon_registration_counts", hackathon_id)
         self.firebase.delete_document(self.collection, hackathon_id)
         logger.warning(
             "Super admin %s deleted hackathon %s (%s). Counts=%s",

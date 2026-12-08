@@ -30,7 +30,7 @@ from app.services.evaluation_routing import (
     worker_urls,
 )
 from app.services.firebase import FirebaseService
-from app.services.hackathon_registration_service import REGISTRATIONS
+from app.services.hackathon_registration_service import COUNTS, REGISTRATIONS
 from app.services.team_service import TEAMS, ENROLLMENTS, JOIN_CODES
 from app.services.verification_service import RATE_LIMITS, SESSIONS
 from app.utils.gcs_video import (
@@ -64,6 +64,7 @@ WIPEABLE_COLLECTIONS: tuple[str, ...] = (
     ENROLLMENTS,
     JOIN_CODES,
     REGISTRATIONS,
+    COUNTS,
     "application_logs",
     "roles",
     # Job rows left by an older worker. Not written by this service.

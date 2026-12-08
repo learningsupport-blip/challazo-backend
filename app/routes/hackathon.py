@@ -476,8 +476,8 @@ async def list_hackathons(
     """
     List hackathons. Students only receive ones open to their product (and campus, for NIAT).
 
-    For a student each item also has ``is_registered``, ``is_eligible`` and
-    ``not_eligible_reason``.
+    For a student each item also has ``is_registered``, ``is_eligible``,
+    ``not_eligible_reason``, ``registration_full`` and ``spots_left``.
     """
     hackathons = await run_sync(service.list_hackathons)
     if current_user.role != "student":
@@ -507,7 +507,8 @@ async def list_hackathon_catalog(
 
     Public when nobody is signed in: only hackathons opened to every university
     and batch. A signed-in student also sees hackathons for their campus, with
-    ``is_registered``, ``is_eligible`` and ``not_eligible_reason`` on each card.
+    ``is_registered``, ``is_eligible``, ``not_eligible_reason``,
+    ``registration_full`` and ``spots_left`` on each card.
     """
     items = await run_sync(
         service.list_hackathon_catalog,

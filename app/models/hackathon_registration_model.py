@@ -36,6 +36,11 @@ class RegistrationSettingsUpdateRequest(BaseModel):
     )
     all_products: Optional[bool] = None
     product_ids: Optional[list[str]] = None
+    max_registrations: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Most students who can register. null removes the limit; omit to keep it.",
+    )
 
     @field_validator("eligible_university_ids", "eligible_batch_ids")
     @classmethod
@@ -73,6 +78,8 @@ class RegistrationSettingsResponse(BaseModel):
     registration_required: bool
     eligible_university_ids: list[str] = Field(default_factory=list)
     eligible_batch_ids: list[str] = Field(default_factory=list)
+    max_registrations: Optional[int] = None
+    registered_count: int = 0
     all_products: bool = True
     product_ids: list[str] = Field(default_factory=list)
     products: list[RegistrationProductOption] = Field(default_factory=list)
@@ -112,3 +119,5 @@ class HackathonRegistrationPage(BaseModel):
     total: int = Field(..., ge=0)
     page: int = Field(..., ge=1)
     page_size: int = Field(..., ge=1, le=100)
+    registered_count: int = Field(0, description="All registrations, not only this filter.")
+    max_registrations: Optional[int] = None

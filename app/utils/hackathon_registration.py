@@ -11,6 +11,7 @@ NON_NIAT and GENERAL students skip 2 and 3. A student with no product
 
 Hackathons saved before registration existed have no fields, so
 ``registration_required`` reads as false and nothing changes for them.
+``max_registrations`` is a positive cap, or None for no limit.
 """
 
 from __future__ import annotations
@@ -37,12 +38,20 @@ def _ids(value: Any) -> list[str]:
     return out
 
 
+def max_registrations(value: Any) -> int | None:
+    """A positive whole number, else None (no limit)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return int(value)
+
+
 def registration_settings(hackathon: dict[str, Any] | None) -> dict[str, Any]:
     data = hackathon or {}
     return {
         "registration_required": bool(data.get("registration_required", False)),
         "eligible_university_ids": _ids(data.get("eligible_university_ids")),
         "eligible_batch_ids": _ids(data.get("eligible_batch_ids")),
+        "max_registrations": max_registrations(data.get("max_registrations")),
     }
 
 

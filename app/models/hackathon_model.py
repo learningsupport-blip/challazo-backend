@@ -276,6 +276,7 @@ class HackathonCreateRequest(BaseModel):
     registration_required: bool = True
     eligible_university_ids: list[str] = Field(default_factory=list)
     eligible_batch_ids: list[str] = Field(default_factory=list)
+    max_registrations: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("name", "description", "guidelines", "evaluator_guidelines", mode="before")
     @classmethod
@@ -561,6 +562,12 @@ class HackathonResponse(BaseModel):
         None,
         description="PRODUCT_NOT_ELIGIBLE | CAMPUS_NOT_ELIGIBLE | BATCH_NOT_ELIGIBLE",
     )
+    registration_full: Optional[bool] = Field(
+        None, description="Signed-in student only. True when max_registrations is reached."
+    )
+    spots_left: Optional[int] = Field(
+        None, description="Signed-in student only, and only when there is a limit."
+    )
     created_by: str
     created_at: ISTDateTime
     updated_at: ISTDateTime
@@ -628,6 +635,8 @@ class HackathonCatalogItem(BaseModel):
     is_registered: Optional[bool] = Field(None, description="Signed-in student only.")
     is_eligible: Optional[bool] = Field(None, description="Signed-in student only.")
     not_eligible_reason: Optional[str] = None
+    registration_full: Optional[bool] = None
+    spots_left: Optional[int] = None
 
 
 class SubmissionLimitUpdateRequest(BaseModel):

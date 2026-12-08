@@ -3,6 +3,11 @@ Hackathon registration: per-hackathon settings, student sign-ups, admin list.
 
 Collection ``hackathon_registrations``: one doc per (hackathon, student), id
 ``{hackathon_id}_{user_id}``. Student details are copied at registration time.
+
+Collection ``hackathon_registration_counts``: one ``{count}`` doc per hackathon,
+changed only inside a transaction together with the registration doc, so
+``max_registrations`` cannot be passed when many students register at once.
+A hackathon with registrations but no counter yet starts from a count of them.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ from app.utils.hackathon_visibility import normalize_visibility, student_can_see
 from app.utils.time import now_ist, now_ist_iso
 
 REGISTRATIONS = "hackathon_registrations"
+COUNTS = "hackathon_registration_counts"
 # TeamService owns these; it imports this module, so the names are repeated here.
 ENROLLMENTS = "hackathon_enrollments"
 SUBMISSIONS = "submissions"
@@ -97,6 +103,7 @@ class HackathonRegistrationService:
         return {
             "hackathon_id": hackathon["id"],
             **registration_settings(hackathon),
+            "registered_count": self.registered_count(hackathon["id"]),
             "all_products": visibility["all_products"],
             "product_ids": visibility["product_ids"],
             "products": products,
@@ -109,10 +116,17 @@ class HackathonRegistrationService:
         hackathon = self._require_hackathon(hackathon_id)
         self.check_campuses(request.eligible_university_ids, request.eligible_batch_ids)
 
+        # Left out keeps the saved limit; null removes it.
+        limit = (
+            request.max_registrations
+            if "max_registrations" in request.model_fields_set
+            else registration_settings(hackathon)["max_registrations"]
+        )
         update: dict[str, Any] = {
             "registration_required": request.registration_required,
             "eligible_university_ids": request.eligible_university_ids,
             "eligible_batch_ids": request.eligible_batch_ids,
+            "max_registrations": limit,
             "updated_at": now_ist_iso(),
         }
         if request.all_products is not None or request.product_ids is not None:
@@ -136,8 +150,41 @@ class HackathonRegistrationService:
             visibility["product_ids"] = product_ids
             update["visibility"] = visibility
 
-        self.firebase.update_document(self.hackathon_service.collection, hackathon["id"], update)
-        return self.get_settings(hackathon["id"])
+        hid = hackathon["id"]
+        seed = self.registered_count(hid)
+
+        def _save(txn: Any) -> None:
+            # Reading the counter here makes a register running at the same time retry.
+            count = self._count_in(txn, hid, seed)
+            if limit is not None and count > limit:
+                raise UnprocessableError(
+                    f"{count} students are already registered. Set the limit to {count} "
+                    "or more, or leave it empty.",
+                    code="MAX_BELOW_CURRENT",
+                )
+            self.firebase.txn_update(txn, self.hackathon_service.collection, hid, update)
+
+        self.firebase.run_transaction(_save)
+        return self.get_settings(hid)
+
+    # --- count ---
+
+    def registered_count(self, hackathon_id: str) -> int:
+        counter = self.firebase.get_document(COUNTS, hackathon_id)
+        if counter is not None:
+            return int(counter.get("count") or 0)
+        rows = self.firebase.query_collection(REGISTRATIONS, "hackathon_id", "==", hackathon_id)
+        return len(rows)
+
+    def _count_in(self, txn: Any, hackathon_id: str, seed: int) -> int:
+        """The counter as read in ``txn``; ``seed`` when the counter does not exist yet."""
+        counter = self.firebase.txn_get(txn, COUNTS, hackathon_id)
+        return int(counter.get("count") or 0) if counter is not None else seed
+
+    def _set_count(self, txn: Any, hackathon_id: str, count: int) -> None:
+        self.firebase.txn_set(
+            txn, COUNTS, hackathon_id, {"count": max(count, 0), "updated_at": now_ist_iso()}
+        )
 
     def check_campuses(self, university_ids: list[str], batch_ids: list[str]) -> None:
         """422 unless every campus is NIAT and every batch is in the selected campuses."""
@@ -205,8 +252,28 @@ class HackathonRegistrationService:
             "batch_name": profile.get("batch_name"),
             "registered_at": now_ist_iso(),
         }
-        self.firebase.set_document(REGISTRATIONS, doc_id, doc)
-        return {"id": doc_id, **doc}
+        hid = hackathon["id"]
+        seed = self.registered_count(hid)
+
+        def _write(txn: Any) -> dict[str, Any]:
+            # Read the limit here too, so an admin lowering it at the same time is seen.
+            current = self.firebase.txn_get(txn, self.hackathon_service.collection, hid) or {}
+            found = self.firebase.txn_get(txn, REGISTRATIONS, doc_id)
+            count = self._count_in(txn, hid, seed)
+            if found:
+                return {"id": doc_id, **found}
+            limit = registration_settings(current)["max_registrations"]
+            if limit is not None and count >= limit:
+                raise ConflictError(
+                    "Registrations for this hackathon are full.",
+                    code="REGISTRATIONS_FULL",
+                )
+            self.firebase.txn_set(txn, REGISTRATIONS, doc_id, doc)
+            self._set_count(txn, hid, count + 1)
+            return {"id": doc_id, **doc}
+
+        result: dict[str, Any] = self.firebase.run_transaction(_write)
+        return result
 
     def cancel(self, hackathon_id: str, user: CurrentUser) -> None:
         """The student drops their own registration, while they have not taken part yet."""
@@ -235,7 +302,20 @@ class HackathonRegistrationService:
         flags = self._usage(user_id, *self._participation(hackathon["id"]))
         if not flags["can_remove"]:
             raise ConflictError(in_use_message, code="REGISTRATION_IN_USE")
-        self.firebase.delete_document(REGISTRATIONS, doc_id)
+
+        hid = hackathon["id"]
+        seed = self.registered_count(hid)
+
+        def _delete(txn: Any) -> None:
+            exists = self.firebase.txn_get(txn, REGISTRATIONS, doc_id)
+            count = self._count_in(txn, hid, seed)
+            if not exists:
+                # Removed by another request since the check above; the spot is already free.
+                raise NotFoundError("Not registered for this hackathon", code="NOT_REGISTERED")
+            self.firebase.txn_delete(txn, REGISTRATIONS, doc_id)
+            self._set_count(txn, hid, count - 1)
+
+        self.firebase.run_transaction(_delete)
 
     @staticmethod
     def _usage(
@@ -289,11 +369,18 @@ class HackathonRegistrationService:
     def statuses_for_student(
         self, user: CurrentUser, hackathons: list[dict[str, Any]]
     ) -> dict[str, dict[str, Any]]:
-        """is_registered / is_eligible / not_eligible_reason per hackathon id."""
+        """is_registered / is_eligible / not_eligible_reason / registration_full /
+        spots_left per hackathon id."""
         registered = {
             str(row.get("hackathon_id"))
             for row in self.firebase.query_collection(REGISTRATIONS, "user_id", "==", user.user_id)
         }
+        limited = [
+            str(hackathon.get("id") or "")
+            for hackathon in hackathons
+            if registration_settings(hackathon)["max_registrations"] is not None
+        ]
+        counters = self.firebase.get_documents(COUNTS, limited) if limited else {}
         out: dict[str, dict[str, Any]] = {}
         for hackathon in hackathons:
             hackathon_id = str(hackathon.get("id") or "")
@@ -304,10 +391,22 @@ class HackathonRegistrationService:
                 product_id=user.product_id,
                 product_category=user.product_category,
             )
+            limit = registration_settings(hackathon)["max_registrations"]
+            spots_left = None
+            if limit is not None:
+                counter = counters.get(hackathon_id)
+                count = (
+                    int(counter.get("count") or 0)
+                    if counter is not None
+                    else self.registered_count(hackathon_id)
+                )
+                spots_left = max(limit - count, 0)
             out[hackathon_id] = {
                 "is_registered": hackathon_id in registered,
                 "is_eligible": reason is None,
                 "not_eligible_reason": reason,
+                "registration_full": spots_left == 0,
+                "spots_left": spots_left,
             }
         return out
 
@@ -342,11 +441,14 @@ class HackathonRegistrationService:
             participation = self._participation(str(items[0]["hackathon_id"]))
             for row in items:
                 row.update(self._usage(str(row.get("user_id") or ""), *participation))
+        hackathon = self._require_hackathon(hackathon_id)
         return {
             "items": items,
             "total": len(rows),
             "page": page,
             "page_size": page_size,
+            "registered_count": self.registered_count(hackathon["id"]),
+            "max_registrations": registration_settings(hackathon)["max_registrations"],
         }
 
     def export_csv(

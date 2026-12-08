@@ -608,3 +608,8 @@ class FirebaseService:
         """Update fields on a document inside an open transaction."""
         ref = self._db.collection(collection).document(document_id)
         transaction.update(ref, data)
+
+    def txn_delete(self, transaction, collection: str, document_id: str) -> None:
+        """Delete a document inside an open transaction."""
+        ref = self._db.collection(collection).document(document_id)
+        transaction.delete(ref)

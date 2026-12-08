@@ -241,8 +241,10 @@ Admin creates a hackathon directly (`POST /hackathons`, multipart form) or throu
 | `GET`/`PUT` | `/hackathons/{id}/visibility` | admin | Products, then campuses (universities) and batches, that can see it |
 | `GET`/`PUT` | `/hackathons/{id}/registration-settings` | admin | `registration_required`, eligible campuses and batches, products; GET also returns the form options |
 | `POST` | `/hackathons/{id}/register` | student | Register for the hackathon (calling again returns the same registration) |
-| `GET` | `/hackathons/{id}/registrations` | admin | Registered students, newest first. `page`, `page_size`, `university_id`, `batch_id` |
+| `DELETE` | `/hackathons/{id}/register` | student | Cancel own registration (`204`). Refused once enrolled, in a team, or submitted |
+| `GET` | `/hackathons/{id}/registrations` | admin | Registered students, newest first. `page`, `page_size`, `university_id`, `batch_id`. Rows carry `has_team` and `has_submission` |
 | `GET` | `/hackathons/{id}/registrations/export` | admin | Same rows as CSV: Name, Email, Product, Campus, Batch, Registered At |
+| `DELETE` | `/hackathons/{id}/registrations/{user_id}` | admin | Remove a student's registration (`204`), same refusal rule |
 | `GET`/`PUT` | `/hackathons/{id}/submission-limit` | admin | 1, 2, or 3 submissions per round |
 | `GET`/`PUT` | `/hackathons/{id}/report-publishing` | admin | Auto-publish approved reports |
 | `GET`/`PUT`/`DELETE` | `/hackathons/{id}/video-analysis-prompts` | admin | Hackathon prompt overrides |
@@ -261,6 +263,10 @@ Visibility order for a student: the product rule first (`all_products`, or the s
 Products are chosen when the hackathon is created: `all_products` (form bool, default true) and `product_ids` (JSON array) on `POST /hackathons`, or the same two fields on a draft. They are stored in `visibility`, so there is one product list.
 
 Registration: a hackathon created now has `registration_required: true`. Older hackathons have no field and behave as before. While it is required, a student who has not called `POST /hackathons/{id}/register` gets `403 REGISTRATION_REQUIRED` from solo enroll, create team, join team, and both submit routes. Eligibility for registering: the student's product must be listed (or `all_products`); a NIAT student must also be on one of `eligible_university_ids` and `eligible_batch_ids` when those lists are set. Academy and General students skip the campus and batch lists. A refusal is `403 {"detail": {"code": "NOT_ELIGIBLE", "reason": "PRODUCT_NOT_ELIGIBLE" | "CAMPUS_NOT_ELIGIBLE" | "BATCH_NOT_ELIGIBLE", "message": ...}}`. Saving a batch outside the selected campuses, or a campus that is not NIAT, is `422`. For a signed-in student, `GET /hackathons`, `GET /hackathons/{id}`, and `GET /hackathons/catalog` add `is_registered`, `is_eligible`, and `not_eligible_reason`; everyone gets `registration_required`.
+
+Cancelling (`DELETE /hackathons/{id}/register`) and admin removal (`DELETE /hackathons/{id}/registrations/{user_id}`) answer `404 NOT_REGISTERED` when there is no registration, and `409 REGISTRATION_IN_USE` when the student has a round enrollment (solo, team leader, or member) or a submission in the hackathon, counting a team submission for every member. After cancelling, the student can register again if still eligible.
+
+`documents_url` is an optional documents link (Google Docs / Drive), handled like `hackathon_url`: a form field on `POST /hackathons` and `PATCH /hackathons/{id}` (omit to keep, empty to clear), a JSON field on drafts, copied by duplicate, and returned by the hackathon, catalog, and draft responses (`null` when unset). It must be an http(s) URL: `400` on the create and edit forms, `422` on a draft `PATCH`.
 
 Leaderboard rank uses `final_score` on submissions whose `review_status` is `approved`. Students on a hackathon they cannot see receive `404`.
 

@@ -350,7 +350,7 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 | `application_logs` | generated id | Signed-in actions for Super Admin Application Logs. Each row has the user, operation, status, duration, and an IST `created_at`. Rows older than 7 days are removed. `GET /admin/access/logs` pages that window with search and filters. |
 | `verification_sessions` | session id | Registration or password-reset OTP/phone state |
 | `otp_rate_limits` | `email:…` / `ip:…` | Sliding-window OTP counters |
-| `hackathons` | hackathon id | Timeline rounds, themes, export sheet ids |
+| `hackathons` | hackathon id | Timeline rounds, themes, export sheet ids, `hackathon_url` and `documents_url` (optional links, `null` on older docs) |
 | `hackathon_drafts` | draft id | Admin wizard drafts before publish |
 | `hackathon_enrollments` | `{hackathonId}_{roundIndex}_{userId}` | One enrollment per user per round |
 | `hackathon_teams` | team id | Round-scoped team + member ids |
@@ -439,7 +439,9 @@ Eligibility (`app/utils/hackathon_registration.py`):
 
 NON_NIAT and GENERAL skip 2 and 3. A student with no product yet is checked like NIAT (same as visibility).
 
-`POST /hackathons/{id}/register` (students only, profile complete): returns the existing registration when there is one; otherwise checks eligibility (`403 NOT_ELIGIBLE` with `reason`), then visibility (`403 NOT_VISIBLE`), and writes `hackathon_registrations/{hackathonId}_{userId}`. There is no deadline or cancel yet. A registration is not re-checked when the admin later narrows eligibility.
+`POST /hackathons/{id}/register` (students only, profile complete): returns the existing registration when there is one; otherwise checks eligibility (`403 NOT_ELIGIBLE` with `reason`), then visibility (`403 NOT_VISIBLE`), and writes `hackathon_registrations/{hackathonId}_{userId}`. There is no deadline. A registration is not re-checked when the admin later narrows eligibility.
+
+Cancel and remove: `DELETE /hackathons/{id}/register` (the student's own) and `DELETE /hackathons/{id}/registrations/{user_id}` (admin, same access as the list) delete the doc and answer `204`. No doc → `404 NOT_REGISTERED`. The registration is in use, `409 REGISTRATION_IN_USE`, when the student has any `hackathon_enrollments` doc in the hackathon (solo, leader, or member; any round) or any `submissions` doc in it, by `student_id` or through a team they belong to (`hackathon_team_id`). The list rows add `has_team` and `has_submission` from the same two queries, run once per page. A solo-enrolled student shows both false but is still in use. The activity log labels these calls "Registered for a hackathon", "Cancelled a registration", and "Removed a registration".
 
 While `registration_required` is true, `HackathonRegistrationService.require_registered` is the one check used by `TeamService.enroll_solo`, `create_team`, `join_team`, and `assert_submission_allowed` (both submit routes). It raises `403 REGISTRATION_REQUIRED`. Participation, revert, and join-code refresh are not blocked.
 

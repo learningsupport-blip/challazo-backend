@@ -105,6 +105,7 @@ class HackathonService:
             "evaluator_guidelines": request.evaluator_guidelines.strip(),
             "theme_ids": theme_ids,
             "hackathon_url": request.hackathon_url,
+            "documents_url": request.documents_url,
             "timeline": [
                 self._normalize_round_for_storage(round_.model_dump(), published=False)
                 for round_ in request.timeline
@@ -210,6 +211,7 @@ class HackathonService:
             "end_time": data.get("end_time"),
             "banner_url": banner_url,
             "hackathon_url": data.get("hackathon_url"),
+            "documents_url": data.get("documents_url"),
             "prizes": prizes,
             "themes": [
                 {
@@ -487,6 +489,8 @@ class HackathonService:
         if "hackathon_url" in request.model_fields_set:
             # Explicitly sent (including cleared/empty → None) updates the URL.
             update["hackathon_url"] = request.hackathon_url
+        if "documents_url" in request.model_fields_set:
+            update["documents_url"] = request.documents_url
         if request.timeline is not None:
             self._validate_round_requirement_links(request.timeline)
             existing_timeline = existing.get("timeline") or []
@@ -770,6 +774,7 @@ class HackathonService:
         enriched = dict(hackathon)
         enriched.setdefault("theme_ids", [])
         enriched.setdefault("hackathon_url", None)
+        enriched.setdefault("documents_url", None)
         apply_window_times(enriched)
         # Older docs omit evaluator guidelines — expose empty string to clients.
         enriched.setdefault("evaluator_guidelines", "")

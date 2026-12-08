@@ -6,6 +6,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.models.hackathon_model import _normalize_optional_url
 from app.models.string_utils import strip_optional
 from app.utils.hackathon_schedule import (
     DEFAULT_END_TIME,
@@ -56,6 +57,7 @@ class HackathonDraftUpdateRequest(BaseModel):
     guidelines: Optional[str] = Field(None, max_length=10000)
     evaluator_guidelines: Optional[str] = Field(None, max_length=10000)
     hackathon_url: Optional[str] = Field(None, max_length=2000)
+    documents_url: Optional[str] = Field(default=None, max_length=2000)
     theme_ids: Optional[list[str]] = None
     timeline: Optional[list[dict]] = None
     prizes: Optional[dict] = None
@@ -83,6 +85,11 @@ class HackathonDraftUpdateRequest(BaseModel):
     @classmethod
     def normalize_optional_text(cls, value: Optional[str]) -> Optional[str]:
         return strip_optional(value)
+
+    @field_validator("documents_url")
+    @classmethod
+    def validate_documents_url(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_url(value, "documents_url")
 
     @field_validator("start_time", mode="before")
     @classmethod
@@ -121,6 +128,7 @@ class HackathonDraftResponse(BaseModel):
     guidelines: Optional[str] = None
     evaluator_guidelines: Optional[str] = None
     hackathon_url: Optional[str] = None
+    documents_url: Optional[str] = None
     theme_ids: list[str] = Field(default_factory=list)
     timeline: list[dict] = Field(default_factory=list)
     prizes: Optional[dict] = None

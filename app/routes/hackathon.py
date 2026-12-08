@@ -387,6 +387,12 @@ async def create_hackathon(
         max_length=2000,
         description="Official hackathon website URL (shown on student dashboard)",
     ),
+    documents_url: str
+    | None = Form(
+        None,
+        max_length=2000,
+        description="Google Docs / Drive link with the hackathon documents",
+    ),
     all_products: str
     | None = Form(
         None,
@@ -404,8 +410,8 @@ async def create_hackathon(
     Create a hackathon. Admin only.
 
     ``prizes``, ``theme_ids``, ``timeline`` and ``product_ids`` are sent as JSON
-    strings within the multipart form; ``banner`` and ``hackathon_url`` are
-    optional. New hackathons require registration (see registration-settings).
+    strings within the multipart form; ``banner``, ``hackathon_url`` and
+    ``documents_url`` are optional. New hackathons require registration (see registration-settings).
     """
     prizes_data = _parse_json_field(prizes, "prizes", {})
     theme_ids_data = _parse_json_field(theme_ids, "theme_ids", [])
@@ -425,6 +431,7 @@ async def create_hackathon(
             evaluator_guidelines=evaluator_guidelines,
             theme_ids=theme_ids_data,
             hackathon_url=hackathon_url,
+            documents_url=documents_url,
             prizes=HackathonPrizes(**prizes_data),
             timeline=[TimelineRound(**item) for item in timeline_data],
             all_products=all_products_flag,
@@ -1085,6 +1092,12 @@ async def update_hackathon(
         max_length=2000,
         description="Official hackathon website URL (omit to leave unchanged)",
     ),
+    documents_url: str
+    | None = Form(
+        None,
+        max_length=2000,
+        description="Documents link (omit to leave unchanged, empty to clear)",
+    ),
     admin: CurrentUser = Depends(get_admin_user),
     service: HackathonService = Depends(get_hackathon_service),
 ) -> HackathonResponse:
@@ -1111,6 +1124,8 @@ async def update_hackathon(
     # Only touch hackathon_url when the form field is present (allows clearing).
     if hackathon_url is not None:
         update_kwargs["hackathon_url"] = hackathon_url
+    if documents_url is not None:
+        update_kwargs["documents_url"] = documents_url
 
     try:
         payload = HackathonUpdateRequest(**update_kwargs)

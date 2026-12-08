@@ -25,7 +25,9 @@ from app.utils.hackathon_round import (
 )
 
 
-def _normalize_optional_url(value: Optional[str]) -> Optional[str]:
+def _normalize_optional_url(
+    value: Optional[str], field: str = "hackathon_url"
+) -> Optional[str]:
     """Accept empty as None; require http(s) absolute URLs otherwise."""
     if value is None:
         return None
@@ -34,7 +36,7 @@ def _normalize_optional_url(value: Optional[str]) -> Optional[str]:
         return None
     parsed = urlparse(stripped)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("hackathon_url must be a valid http(s) URL")
+        raise ValueError(f"{field} must be a valid http(s) URL")
     return stripped
 
 
@@ -255,6 +257,11 @@ class HackathonCreateRequest(BaseModel):
         max_length=2000,
         description="Official hackathon website URL shown on the student dashboard.",
     )
+    documents_url: Optional[str] = Field(
+        None,
+        max_length=2000,
+        description="Google Docs / Drive link with the hackathon documents.",
+    )
     timeline: list[TimelineRound] = Field(default_factory=list)
     prizes: HackathonPrizes
     all_products: bool = Field(
@@ -289,6 +296,11 @@ class HackathonCreateRequest(BaseModel):
     @classmethod
     def validate_hackathon_url(cls, value: Optional[str]) -> Optional[str]:
         return _normalize_optional_url(value)
+
+    @field_validator("documents_url")
+    @classmethod
+    def validate_documents_url(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_url(value, "documents_url")
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -344,6 +356,7 @@ class HackathonUpdateRequest(BaseModel):
     )
     theme_ids: Optional[list[str]] = Field(None, min_length=1)
     hackathon_url: Optional[str] = Field(None, max_length=2000)
+    documents_url: Optional[str] = Field(None, max_length=2000)
     timeline: Optional[list[TimelineRound]] = None
     prizes: Optional[HackathonPrizes] = None
 
@@ -358,6 +371,11 @@ class HackathonUpdateRequest(BaseModel):
     @classmethod
     def validate_hackathon_url(cls, value: Optional[str]) -> Optional[str]:
         return _normalize_optional_url(value)
+
+    @field_validator("documents_url")
+    @classmethod
+    def validate_documents_url(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_url(value, "documents_url")
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -475,6 +493,10 @@ class HackathonResponse(BaseModel):
         None,
         description="Official hackathon website URL for students.",
     )
+    documents_url: Optional[str] = Field(
+        None,
+        description="Google Docs / Drive link with the hackathon documents.",
+    )
     timeline: list[TimelineRound]
     prizes: HackathonPrizes
     working_demo_video_required: bool = Field(
@@ -575,6 +597,7 @@ class HackathonCatalogItem(BaseModel):
     end_time: str = DEFAULT_END_TIME
     banner_url: Optional[str] = None
     hackathon_url: Optional[str] = None
+    documents_url: Optional[str] = None
     prizes: Optional[HackathonPrizes] = None
     themes: list[ThemeSummary] = Field(default_factory=list)
     status: str = Field(

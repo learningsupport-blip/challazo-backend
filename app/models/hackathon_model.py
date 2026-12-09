@@ -25,7 +25,9 @@ from app.utils.hackathon_round import (
 )
 
 
-def _normalize_optional_url(value: Optional[str]) -> Optional[str]:
+def _normalize_optional_url(
+    value: Optional[str], field: str = "hackathon_url"
+) -> Optional[str]:
     """Accept empty as None; require http(s) absolute URLs otherwise."""
     if value is None:
         return None
@@ -34,7 +36,7 @@ def _normalize_optional_url(value: Optional[str]) -> Optional[str]:
         return None
     parsed = urlparse(stripped)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("hackathon_url must be a valid http(s) URL")
+        raise ValueError(f"{field} must be a valid http(s) URL")
     return stripped
 
 
@@ -255,18 +257,51 @@ class HackathonCreateRequest(BaseModel):
         max_length=2000,
         description="Official hackathon website URL shown on the student dashboard.",
     )
+    documents_url: Optional[str] = Field(
+        None,
+        max_length=2000,
+        description="Google Docs / Drive link with the hackathon documents.",
+    )
     timeline: list[TimelineRound] = Field(default_factory=list)
     prizes: HackathonPrizes
+    all_products: bool = Field(
+        True,
+        description="True opens the hackathon to every product. Stored in visibility.",
+    )
+    product_ids: list[str] = Field(
+        default_factory=list,
+        description="Products that can see and register when all_products is false.",
+    )
+    # Set by draft publish; the create form keeps the defaults.
+    registration_required: bool = True
+    eligible_university_ids: list[str] = Field(default_factory=list)
+    eligible_batch_ids: list[str] = Field(default_factory=list)
+    max_registrations: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("name", "description", "guidelines", "evaluator_guidelines", mode="before")
     @classmethod
     def normalize_required_text(cls, value: str) -> str:
         return strip_required(value)
 
+    @field_validator("product_ids", "eligible_university_ids", "eligible_batch_ids")
+    @classmethod
+    def dedupe_product_ids(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
+
     @field_validator("hackathon_url")
     @classmethod
     def validate_hackathon_url(cls, value: Optional[str]) -> Optional[str]:
         return _normalize_optional_url(value)
+
+    @field_validator("documents_url")
+    @classmethod
+    def validate_documents_url(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_url(value, "documents_url")
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -322,6 +357,7 @@ class HackathonUpdateRequest(BaseModel):
     )
     theme_ids: Optional[list[str]] = Field(None, min_length=1)
     hackathon_url: Optional[str] = Field(None, max_length=2000)
+    documents_url: Optional[str] = Field(None, max_length=2000)
     timeline: Optional[list[TimelineRound]] = None
     prizes: Optional[HackathonPrizes] = None
 
@@ -336,6 +372,11 @@ class HackathonUpdateRequest(BaseModel):
     @classmethod
     def validate_hackathon_url(cls, value: Optional[str]) -> Optional[str]:
         return _normalize_optional_url(value)
+
+    @field_validator("documents_url")
+    @classmethod
+    def validate_documents_url(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_optional_url(value, "documents_url")
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -453,6 +494,10 @@ class HackathonResponse(BaseModel):
         None,
         description="Official hackathon website URL for students.",
     )
+    documents_url: Optional[str] = Field(
+        None,
+        description="Google Docs / Drive link with the hackathon documents.",
+    )
     timeline: list[TimelineRound]
     prizes: HackathonPrizes
     working_demo_video_required: bool = Field(
@@ -504,6 +549,25 @@ class HackathonResponse(BaseModel):
         None,
         description="Time-limited HTTPS URL for the banner image.",
     )
+    registration_required: bool = Field(
+        False,
+        description=(
+            "Students must POST /hackathons/{id}/register before teams, enrollment, "
+            "or submissions. False for hackathons created before registration existed."
+        ),
+    )
+    is_registered: Optional[bool] = Field(None, description="Signed-in student only.")
+    is_eligible: Optional[bool] = Field(None, description="Signed-in student only.")
+    not_eligible_reason: Optional[str] = Field(
+        None,
+        description="PRODUCT_NOT_ELIGIBLE | CAMPUS_NOT_ELIGIBLE | BATCH_NOT_ELIGIBLE",
+    )
+    registration_full: Optional[bool] = Field(
+        None, description="Signed-in student only. True when max_registrations is reached."
+    )
+    spots_left: Optional[int] = Field(
+        None, description="Signed-in student only, and only when there is a limit."
+    )
     created_by: str
     created_at: ISTDateTime
     updated_at: ISTDateTime
@@ -540,6 +604,7 @@ class HackathonCatalogItem(BaseModel):
     end_time: str = DEFAULT_END_TIME
     banner_url: Optional[str] = None
     hackathon_url: Optional[str] = None
+    documents_url: Optional[str] = None
     prizes: Optional[HackathonPrizes] = None
     themes: list[ThemeSummary] = Field(default_factory=list)
     status: str = Field(
@@ -566,6 +631,12 @@ class HackathonCatalogItem(BaseModel):
         description="IST calendar days until featured round end_date when open.",
     )
     featured_round: HackathonCatalogRound
+    registration_required: bool = False
+    is_registered: Optional[bool] = Field(None, description="Signed-in student only.")
+    is_eligible: Optional[bool] = Field(None, description="Signed-in student only.")
+    not_eligible_reason: Optional[str] = None
+    registration_full: Optional[bool] = None
+    spots_left: Optional[int] = None
 
 
 class SubmissionLimitUpdateRequest(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from app.models.product_model import ProductCreateRequest
@@ -14,6 +15,25 @@ class FakeFirebase:
         self.deleted_users: list[str] = []
         self.created: list[dict] = []
         self.phone_token_payload = {"uid": "temp-phone-uid", "phone_number": "+919876543210"}
+        self._txn_lock = threading.Lock()
+
+    # One transaction at a time, which is what Firestore guarantees for the
+    # documents a transaction reads and writes.
+    def run_transaction(self, callback):
+        with self._txn_lock:
+            return callback(None)
+
+    def txn_get(self, transaction, collection, document_id):
+        return self.get_document(collection, document_id)
+
+    def txn_set(self, transaction, collection, document_id, data):
+        self.set_document(collection, document_id, data)
+
+    def txn_update(self, transaction, collection, document_id, data):
+        self.update_document(collection, document_id, data)
+
+    def txn_delete(self, transaction, collection, document_id):
+        self.delete_document(collection, document_id)
 
     def set_document(self, collection, document_id, data):
         self.store[(collection, document_id)] = dict(data)
@@ -30,6 +50,18 @@ class FakeFirebase:
     def delete_document(self, collection, document_id):
         self.store.pop((collection, document_id), None)
         return True
+
+    def get_documents(self, collection, document_ids):
+        return {
+            doc_id: dict(self.store[(collection, doc_id)])
+            for doc_id in document_ids
+            if (collection, doc_id) in self.store
+        }
+
+    def delete_documents(self, collection, document_ids):
+        for doc_id in document_ids:
+            self.store.pop((collection, doc_id), None)
+        return len(document_ids)
 
     def get_collection(self, collection):
         return [

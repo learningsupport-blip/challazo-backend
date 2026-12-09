@@ -47,6 +47,7 @@ from app.utils.hackathon_round import (
     round_is_published,
     validate_round_publishable,
 )
+from app.utils.hackathon_registration import registration_settings
 from app.utils.hackathon_visibility import normalize_visibility, visible_to_viewer
 from app.utils.image_upload import prepare_card_banner, resolve_image_content_type
 
@@ -84,6 +85,7 @@ class HackathonService:
         """Create a hackathon document, optionally uploading a banner image."""
         self._validate_round_requirement_links(request.timeline)
         theme_ids = self.theme_service.validate_theme_ids(request.theme_ids)
+        product_ids = self.checked_product_ids(request.all_products, request.product_ids)
 
         hackathon_id = new_id()
         now = now_ist_iso()
@@ -103,6 +105,7 @@ class HackathonService:
             "evaluator_guidelines": request.evaluator_guidelines.strip(),
             "theme_ids": theme_ids,
             "hackathon_url": request.hackathon_url,
+            "documents_url": request.documents_url,
             "timeline": [
                 self._normalize_round_for_storage(round_.model_dump(), published=False)
                 for round_ in request.timeline
@@ -112,7 +115,16 @@ class HackathonService:
             "created_by": created_by,
             "created_at": now,
             "updated_at": now,
-            "visibility": normalize_visibility({}),
+            "visibility": {
+                **normalize_visibility({}),
+                "all_products": request.all_products,
+                "product_ids": product_ids,
+            },
+            # New hackathons need registration. Older ones have no field (= not required).
+            "registration_required": request.registration_required,
+            "eligible_university_ids": request.eligible_university_ids,
+            "eligible_batch_ids": request.eligible_batch_ids,
+            "max_registrations": request.max_registrations,
             # Snapshot of approved evaluators at creation. Settings can narrow it.
             "evaluator_ids": self._approved_evaluator_ids(),
         }
@@ -200,6 +212,7 @@ class HackathonService:
             "end_time": data.get("end_time"),
             "banner_url": banner_url,
             "hackathon_url": data.get("hackathon_url"),
+            "documents_url": data.get("documents_url"),
             "prizes": prizes,
             "themes": [
                 {
@@ -230,6 +243,7 @@ class HackathonService:
                 "max_team_size": max_size,
                 "team_mode_label": round_.get("team_mode_label") or team_mode_label,
             },
+            "registration_required": registration_settings(data)["registration_required"],
         }
 
     def get_submission_limit(self, hackathon_id: str) -> dict[str, Any]:
@@ -326,17 +340,7 @@ class HackathonService:
             ]
             if outside:
                 raise ValueError("Each selected batch must belong to a selected university")
-        product_ids = list(request.product_ids)
-        if request.all_products:
-            product_ids = []
-        elif not product_ids:
-            raise ValueError("Select at least one product, or choose all products")
-        else:
-            known_products = {
-                item["id"] for item in ProductService(firebase=self.firebase).list_products()
-            }
-            if any(item not in known_products for item in product_ids):
-                raise ValueError("One or more products do not exist")
+        product_ids = self.checked_product_ids(request.all_products, request.product_ids)
         self.firebase.update_document(
             self.collection,
             hackathon_id,
@@ -353,6 +357,17 @@ class HackathonService:
             },
         )
         return self.get_visibility(hackathon_id)
+
+    def checked_product_ids(self, all_products: bool, product_ids: list[str]) -> list[str]:
+        """Product ids to store in visibility. Empty when every product is selected."""
+        if all_products:
+            return []
+        if not product_ids:
+            raise ValueError("Select at least one product, or choose all products")
+        known = {item["id"] for item in ProductService(firebase=self.firebase).list_products()}
+        if any(item not in known for item in product_ids):
+            raise ValueError("One or more products do not exist")
+        return list(product_ids)
 
     def _visibility_catalog(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         catalogue = UniversityService(firebase=self.firebase)
@@ -475,6 +490,8 @@ class HackathonService:
         if "hackathon_url" in request.model_fields_set:
             # Explicitly sent (including cleared/empty → None) updates the URL.
             update["hackathon_url"] = request.hackathon_url
+        if "documents_url" in request.model_fields_set:
+            update["documents_url"] = request.documents_url
         if request.timeline is not None:
             self._validate_round_requirement_links(request.timeline)
             existing_timeline = existing.get("timeline") or []
@@ -640,9 +657,14 @@ class HackathonService:
                 "team_join_codes",
                 [str(row["id"]) for row in related["join_codes"] if row.get("id")],
             ),
+            "registrations": self.firebase.delete_documents(
+                "hackathon_registrations",
+                [str(row["id"]) for row in related["registrations"] if row.get("id")],
+            ),
             "github_jobs": self.firebase.delete_documents("github_analysis_jobs", job_ids),
             "hackathon": 1,
         }
+        self.firebase.delete_document("hackathon_registration_counts", hackathon_id)
         self.firebase.delete_document(self.collection, hackathon_id)
         logger.warning(
             "Super admin %s deleted hackathon %s (%s). Counts=%s",
@@ -670,6 +692,9 @@ class HackathonService:
             ),
             "join_codes": self.firebase.query_collection(
                 "team_join_codes", "hackathon_id", "==", hackathon_id
+            ),
+            "registrations": self.firebase.query_collection(
+                "hackathon_registrations", "hackathon_id", "==", hackathon_id
             ),
         }
 
@@ -751,6 +776,7 @@ class HackathonService:
         enriched = dict(hackathon)
         enriched.setdefault("theme_ids", [])
         enriched.setdefault("hackathon_url", None)
+        enriched.setdefault("documents_url", None)
         apply_window_times(enriched)
         # Older docs omit evaluator guidelines — expose empty string to clients.
         enriched.setdefault("evaluator_guidelines", "")

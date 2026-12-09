@@ -48,6 +48,21 @@ class ConflictError(AppError):
     status_code = status.HTTP_409_CONFLICT
 
 
+class UnprocessableError(AppError):
+    status_code = 422
+
+
+class NotEligibleError(ForbiddenError):
+    """403 NOT_ELIGIBLE with a ``reason`` code the UI can show."""
+
+    def __init__(self, detail: str, *, reason: str):
+        super().__init__(detail, code="NOT_ELIGIBLE")
+        self.reason = reason
+
+    def client_detail(self) -> dict[str, str]:
+        return {"code": "NOT_ELIGIBLE", "reason": self.reason, "message": self.detail}
+
+
 class TooManyRequestsError(AppError):
     status_code = status.HTTP_429_TOO_MANY_REQUESTS
 

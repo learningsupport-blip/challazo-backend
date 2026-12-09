@@ -128,6 +128,7 @@ Startup (`lifespan`):
 | `access` | `/admin/access` | Super Admin roles, permissions, and staff logins |
 | `settings` | `/super-admin/settings` | Super Admin only: profile-password change, registration OTP toggles, deleting one hackathon and its submissions, and Reset Database. A wrong Profile Password is 400, so the login session stays. Admin and custom roles get 403. |
 | `hackathon` | `/hackathons` | CRUD, drafts, round publish, **catalog**, leaderboard |
+| `hackathon_registration` | `/hackathons` | Registration settings, student register, admin registrations list and CSV |
 | `teams` | `/hackathons` | Round enrollment, create/join team, join codes |
 | `submissions` | `/submissions` | Upload, assign, evaluate, GitHub AI, review, Sheets export |
 | `theme` | `/themes` | Reusable problem themes |
@@ -349,11 +350,13 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 | `application_logs` | generated id | Signed-in actions for Super Admin Application Logs. Each row has the user, operation, status, duration, and an IST `created_at`. Rows older than 7 days are removed. `GET /admin/access/logs` pages that window with search and filters. |
 | `verification_sessions` | session id | Registration or password-reset OTP/phone state |
 | `otp_rate_limits` | `email:…` / `ip:…` | Sliding-window OTP counters |
-| `hackathons` | hackathon id | Timeline rounds, themes, export sheet ids |
+| `hackathons` | hackathon id | Timeline rounds, themes, export sheet ids, `hackathon_url` and `documents_url` (optional links, `null` on older docs) |
 | `hackathon_drafts` | draft id | Admin wizard drafts before publish |
 | `hackathon_enrollments` | `{hackathonId}_{roundIndex}_{userId}` | One enrollment per user per round |
 | `hackathon_teams` | team id | Round-scoped team + member ids |
 | `team_join_codes` | code | 6-digit codes, ~5 minute TTL |
+| `hackathon_registrations` | `{hackathonId}_{userId}` | One registration per student per hackathon: name, email, product, campus, batch (copied at registration), `registered_at` |
+| `hackathon_registration_counts` | hackathon id | `{count, updated_at}`: registrations for the hackathon, changed only in a transaction |
 | `submissions` | submission id | Student work, scorecard, review, GitHub AI |
 | `analysis` | submission id | Gemini video result (report, checklist, scores) |
 | `themes` | theme id | Problem catalogue |
@@ -407,7 +410,9 @@ Admin draft  →  POST /hackathons
 
 `POST /hackathons/{id}/duplicate` (admin or super admin) opens a draft filled from that hackathon: name with ` (copy)`, description, dates, guidelines, themes, prizes, rounds, and the banner. Rounds are unpublished and leaderboards are not published. Visibility, submission limit, report auto-publish, the evaluator roster, and video-analysis prompt overrides are stored on the draft and written onto the new hackathon when the draft is published. Submissions, teams, and scores stay on the original.
              →  Settings → Visibility (universities and batches; default is everyone)
+             →  Settings → Registration (required by default; eligible campuses/batches)
              →  publish round (matching students can enroll)
+             →  students register (POST /hackathons/{id}/register)
              →  students enroll (solo or team)
              →  up to max_submissions per student/team per round (default 1, max 3)
              →  admin assigns evaluator(s)
@@ -416,6 +421,34 @@ Admin draft  →  POST /hackathons
              →  admin approve (optional publish now / auto-publish)
              →  admin publish leaderboard (ranks + email)
 ```
+
+### 9.1a Registration and eligibility
+
+Products are picked when the hackathon (or draft) is created and stored in `visibility.all_products` / `product_ids`. Registration reads the same fields, so there is one product list.
+
+Hackathon fields: `registration_required`, `eligible_university_ids`, `eligible_batch_ids`. `create_hackathon` writes `true, [], []` unless the request carries them (draft publish does). A document without them (created before this feature) reads as not required, so it behaves as before.
+
+Registration limit: `max_registrations` (positive number, or `null` for no limit; missing reads as `null`). The count lives in `hackathon_registration_counts/{hackathonId}`, not on the hackathon document, so other writes to the hackathon cannot overwrite it. Register reads the hackathon (for the limit), the registration doc, and the counter in one Firestore transaction, then writes the registration and `count + 1`, or refuses with `409 REGISTRATIONS_FULL`. Cancel and admin removal delete the doc and write `count - 1` in a transaction. Saving the settings reads the counter in a transaction and refuses a limit below it (`422 MAX_BELOW_CURRENT`). Because each transaction reads what the other writes, Firestore retries one of them when they overlap, so the count cannot pass the limit. A hackathon with registrations but no counter yet starts from a count of its registration docs. Every registration writes the counter, even without a limit, so the count is right if a limit is added later. One counter document takes roughly one sustained write per second; bursts retry, and a very large rush can fail a request after Firestore's retries (the student sees a 500 and can try again).
+
+Drafts hold the same fields, `max_registrations` included (wizard step `who_can_join`, before `review`). An explicit `null` in a draft `PATCH` removes the limit. Draft `PATCH` and publish run the same campus/batch checks as the settings PUT. A draft saved without them reads as `true, [], []`. Duplicating a hackathon puts the source's settings on the draft, where the admin can edit them.
+
+`GET/PUT /hackathons/{id}/registration-settings` (admin, or a custom role with Hackathons) edits them. The GET also returns every product and the NIAT campuses with their batches. The PUT may also send `all_products` / `product_ids`, which update `visibility` (the stored campus rule is kept). Validation (`422`): campuses must be NIAT (`CAMPUS_NOT_NIAT`), batches must exist (`UNKNOWN_BATCH`) and belong to a selected campus, or to any NIAT campus when none is selected (`BATCH_NOT_IN_CAMPUSES`), products as in visibility (`INVALID_PRODUCTS`).
+
+Eligibility (`app/utils/hackathon_registration.py`):
+
+1. Product: `all_products`, or the student's `product_id` in `product_ids` → else `PRODUCT_NOT_ELIGIBLE`.
+2. NIAT student and `eligible_university_ids` set → `university_id` must be in it → else `CAMPUS_NOT_ELIGIBLE`.
+3. NIAT student and `eligible_batch_ids` set → `batch_id` must be in it → else `BATCH_NOT_ELIGIBLE`.
+
+NON_NIAT and GENERAL skip 2 and 3. A student with no product yet is checked like NIAT (same as visibility).
+
+`POST /hackathons/{id}/register` (students only, profile complete): returns the existing registration when there is one; otherwise checks eligibility (`403 NOT_ELIGIBLE` with `reason`), then visibility (`403 NOT_VISIBLE`), and writes `hackathon_registrations/{hackathonId}_{userId}`. There is no deadline. A registration is not re-checked when the admin later narrows eligibility.
+
+Cancel and remove: `DELETE /hackathons/{id}/register` (the student's own) and `DELETE /hackathons/{id}/registrations/{user_id}` (admin, same access as the list) delete the doc and answer `204`. No doc → `404 NOT_REGISTERED`. The registration is in use, `409 REGISTRATION_IN_USE`, when the student has any `hackathon_enrollments` doc in the hackathon (solo, leader, or member; any round) or any `submissions` doc in it, by `student_id` or through a team they belong to (`hackathon_team_id`). The list rows add `has_team`, `has_enrollment`, `has_submission`, and `can_remove` (all three false) from the same two queries, run once per page. `HackathonRegistrationService._usage` computes them and is also what the delete endpoints check, so `can_remove` always matches the delete result. The activity log labels these calls "Registered for a hackathon", "Cancelled a registration", and "Removed a registration".
+
+While `registration_required` is true, `HackathonRegistrationService.require_registered` is the one check used by `TeamService.enroll_solo`, `create_team`, `join_team`, and `assert_submission_allowed` (both submit routes). It raises `403 REGISTRATION_REQUIRED`. Participation, revert, and join-code refresh are not blocked.
+
+Student `GET /hackathons`, `/hackathons/{id}`, and `/hackathons/catalog` add `is_registered`, `is_eligible`, and `not_eligible_reason`. `GET /hackathons/{id}/registrations` (paginated, newest first, `university_id` / `batch_id` filters) and `/registrations/export` (CSV) are the admin views. Students also get `registration_full` and `spots_left` (`null` without a limit); the settings GET and the admin list return `registered_count` and `max_registrations`. Hackathon purge and Reset Database delete the registrations and the counter too.
 
 ### 9.2 Enrollment and teams
 

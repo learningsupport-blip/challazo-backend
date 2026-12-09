@@ -24,6 +24,7 @@ from app.models.team_model import (
 )
 from app.models.user_model import CurrentUser
 from app.services.firebase import FirebaseService
+from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.hackathon_service import HackathonService
 from app.services.submission.uniqueness import (
     SUBMISSION_LIMIT_MESSAGE,
@@ -72,10 +73,16 @@ class TeamService:
         hackathon_service: HackathonService | None = None,
         user_service: UserService | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        registrations: HackathonRegistrationService | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.hackathon_service = hackathon_service or HackathonService(firebase=self.firebase)
         self.user_service = user_service or UserService(firebase=self.firebase)
+        self.registrations = registrations or HackathonRegistrationService(
+            firebase=self.firebase,
+            hackathon_service=self.hackathon_service,
+            user_service=self.user_service,
+        )
         self._now = now_fn or now_ist
 
     def get_participation(
@@ -373,6 +380,7 @@ class TeamService:
                 code="TEAM_REQUIRED",
             )
         self._assert_student(user)
+        self.registrations.require_registered(hackathon, user.user_id)
         if self._get_enrollment_doc(hackathon_id, round_index, user.user_id):
             raise ConflictError(
                 "You are already enrolled for this round",
@@ -508,6 +516,7 @@ class TeamService:
                 code="ALREADY_ENROLLED",
             )
 
+        self.registrations.require_registered(hackathon, user.user_id)
         profile = self._student_profile(user.user_id)
         team_id = new_uuid()
         now = now_ist_iso()
@@ -570,6 +579,7 @@ class TeamService:
                 code="SOLO_HACKATHON",
             )
         self._assert_student(user)
+        self.registrations.require_registered(hackathon, user.user_id)
         if self._get_enrollment_doc(hackathon_id, round_index, user.user_id):
             raise ConflictError(
                 "You are already enrolled for this round",
@@ -673,6 +683,7 @@ class TeamService:
         """
         hackathon = self._require_hackathon(hackathon_id)
         self._assert_visible_to_student_id(hackathon, student_id)
+        self.registrations.require_registered(hackathon, student_id)
         _, _, bounds = self._resolve_round(hackathon, round_index)
         self._assert_round_open_for_submission(hackathon, round_index)
         enrollment = self._get_enrollment_doc(hackathon_id, round_index, student_id)

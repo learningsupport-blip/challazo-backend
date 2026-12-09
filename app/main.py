@@ -18,6 +18,7 @@ from app.routes import (
     evaluation_prompt,
     evaluation_requirement,
     hackathon,
+    hackathon_registration,
     internal_jobs,
     metric_scoring,
     performance_analysis,
@@ -133,6 +134,7 @@ app.include_router(activity.router)
 app.include_router(settings.router)
 app.include_router(submissions.router)
 app.include_router(hackathon.router)
+app.include_router(hackathon_registration.router)
 app.include_router(teams.router)
 app.include_router(theme.router)
 app.include_router(university.router)

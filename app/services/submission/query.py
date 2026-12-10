@@ -132,8 +132,7 @@ class QueryMixin:
             "members": [self._solo_member_from_student(student_id, team_name)],
         }
 
-    @staticmethod
-    def _project_submission_team_members(raw: Any) -> list[dict[str, str]]:
+    def _project_submission_team_members(self, raw: Any) -> list[dict[str, str]]:
         if isinstance(raw, dict):
             rows = [raw]
         elif isinstance(raw, list):
@@ -150,12 +149,16 @@ class QueryMixin:
             role = str(item.get("role") or "member").strip().lower()
             if role not in ("leader", "member"):
                 role = "member"
+            # The roster does not store niat_id; read it from the user's profile.
+            profile = self.user_service.get_user(user_id)
+            profile = profile if isinstance(profile, dict) else {}
             members.append(
                 {
                     "user_id": user_id,
                     "name": str(item.get("name") or "").strip() or user_id,
                     "email": str(item.get("email") or "").strip(),
                     "role": role,
+                    "niat_id": str(profile.get("niat_id") or "").strip(),
                 }
             )
         return members
@@ -170,6 +173,7 @@ class QueryMixin:
             "name": name,
             "email": email,
             "role": "leader",
+            "niat_id": str(profile.get("niat_id") or "").strip(),
         }
 
     def assert_can_evaluate(

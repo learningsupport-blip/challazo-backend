@@ -369,6 +369,7 @@ class SubmissionTeamMember(BaseModel):
     name: str
     email: str = ""
     role: Literal["leader", "member"] = "member"
+    niat_id: str = ""
 
 
 class SubmissionTeamResponse(BaseModel):

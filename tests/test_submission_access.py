@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.models.submission_model import SubmissionTeamResponse
 from app.models.user_model import CurrentUser
 from app.services.submission_service import SubmissionService
 from tests.conftest import make_submission_doc
@@ -190,6 +191,11 @@ def test_admin_gets_three_member_team_roster(service: SubmissionService, admin_u
         return None
 
     service.firebase.get_document.side_effect = get_document
+    profiles = {
+        "u-001": {"name": "Alapati", "niat_id": " NIAT-001 "},
+        "u-002": {"name": "Bharathi G"},  # no NIAT ID on record
+    }
+    service.user_service.get_user.side_effect = profiles.get  # u-003: user doc missing
     result = service.get_submission_team("sub-1", admin_user)
     assert result is not None
     assert result["team_id"] == "team-1"
@@ -199,6 +205,11 @@ def test_admin_gets_three_member_team_roster(service: SubmissionService, admin_u
     assert all(m["user_id"] and m["name"] and m["email"] for m in result["members"])
     assert sum(1 for m in result["members"] if m["role"] == "leader") == 1
     assert result["members"][0]["role"] == "leader"
+    assert [m["niat_id"] for m in result["members"]] == ["NIAT-001", "", ""]
+    # Names still come from the roster, not the profile.
+    assert result["members"][0]["name"] == "Bhargava Rama Bharadwaj Alapati"
+    response = SubmissionTeamResponse(**result).model_dump()
+    assert response["members"][0]["niat_id"] == "NIAT-001"
 
 
 def test_solo_submission_team_roster_is_one_member(
@@ -209,6 +220,7 @@ def test_solo_submission_team_roster_is_one_member(
     service.user_service.get_user.return_value = {
         "name": "Solo Student",
         "email": "solo@example.com",
+        "niat_id": "NIAT-123",
     }
     result = service.get_submission_team("sub-1", admin_user)
     assert result is not None
@@ -220,9 +232,21 @@ def test_solo_submission_team_roster_is_one_member(
             "name": "Solo Student",
             "email": "solo@example.com",
             "role": "leader",
+            "niat_id": "NIAT-123",
         }
     ]
     service.user_service.get_user.assert_called_once_with("student-1")
+
+
+def test_solo_member_without_profile_has_empty_niat_id(
+    service: SubmissionService, admin_user: CurrentUser
+):
+    doc = make_submission_doc(student_id="student-1", hackathon_team_id=None)
+    service.firebase.get_document.return_value = {k: v for k, v in doc.items() if k != "id"}
+    service.user_service.get_user.return_value = None
+    result = service.get_submission_team("sub-1", admin_user)
+    assert result is not None
+    assert result["members"][0]["niat_id"] == ""
 
 
 def test_unrelated_user_cannot_read_submission_team(

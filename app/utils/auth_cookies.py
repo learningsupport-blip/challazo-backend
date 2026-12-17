@@ -103,6 +103,27 @@ def set_csrf_cookie(response: Response, token: str | None = None) -> str:
     return value
 
 
+def set_forwarded_cookie(
+    response: Response,
+    name: str,
+    value: str,
+    *,
+    path: str,
+    max_age: int | None,
+    httponly: bool,
+) -> None:
+    """Re-issue a cookie from the auth service on this API's domain."""
+    response.set_cookie(
+        key=name,
+        value=value,
+        httponly=httponly,
+        secure=_cookie_secure(),
+        samesite=_cookie_samesite(),
+        max_age=max_age,
+        path=path,
+    )
+
+
 def clear_auth_cookie(response: Response) -> None:
     """Remove the session cookie on logout."""
     response.delete_cookie(

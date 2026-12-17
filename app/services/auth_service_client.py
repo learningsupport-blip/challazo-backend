@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -42,6 +43,14 @@ def auth_service_issuer() -> str:
     return os.getenv("AUTH_SERVICE_ISSUER", "").strip() or DEFAULT_ISSUER
 
 
+@dataclass
+class ForwardedResponse:
+    status_code: int
+    body: bytes = b""
+    content_type: str | None = None
+    set_cookies: list[str] = field(default_factory=list)
+
+
 class AuthServiceClient:
     def __init__(self, session: Any = None):
         self.session = session or requests
@@ -58,9 +67,13 @@ class AuthServiceClient:
         params: list[tuple[str, str]] | None = None,
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
-    ) -> requests.Response:
-        """Send one request on to the auth service as it came in."""
-        return self.session.request(
+    ) -> ForwardedResponse:
+        """Send one request on to the auth service as it came in.
+
+        Raises ``requests.Timeout`` / ``requests.RequestException`` when the
+        service does not answer.
+        """
+        response = self.session.request(
             method,
             f"{auth_service_url()}/{path.lstrip('/')}",
             params=params,
@@ -68,6 +81,12 @@ class AuthServiceClient:
             headers=headers or {},
             timeout=FORWARD_TIMEOUT,
             allow_redirects=False,
+        )
+        return ForwardedResponse(
+            status_code=response.status_code,
+            body=response.content,
+            content_type=response.headers.get("Content-Type"),
+            set_cookies=_set_cookie_headers(response),
         )
 
     def fetch_jwks(self) -> dict[str, Any]:
@@ -159,3 +178,13 @@ class AuthServiceClient:
 
 def _to_json(value: Any) -> bytes:
     return json.dumps(value, default=str).encode("utf-8")
+
+
+def _set_cookie_headers(response: requests.Response) -> list[str]:
+    # requests folds repeated Set-Cookie headers into one; the raw urllib3
+    # headers keep them apart.
+    raw_headers = getattr(response.raw, "headers", None)
+    if raw_headers is not None and hasattr(raw_headers, "getlist"):
+        return list(raw_headers.getlist("Set-Cookie"))
+    value = response.headers.get("Set-Cookie")
+    return [value] if value else []

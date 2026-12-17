@@ -2,17 +2,57 @@
 challazo-auth-service on this API.
 
     GET  /auth-mode        -> which login the frontend should use (public)
+    *    /auth-v2/{path}   -> forwarded to AUTH_SERVICE_URL/auth/{path}
+
+The existing ``/auth/*`` routes are not touched. Cookies the auth service sets
+(the refresh token) are re-issued for this domain under ``/auth-v2``. When a
+forwarded answer carries ``access_token``, the usual ``access_token`` and
+``csrf_token`` cookies are set too, so the rest of the frontend keeps working.
 """
 
-from fastapi import APIRouter, Depends
+from __future__ import annotations
+
+import json
+import logging
+from http.cookies import CookieError, SimpleCookie
+from typing import Any
+
+import requests
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
 
 from app.dependencies import get_app_settings_service
 from app.models.settings_model import AuthModeResponse
 from app.services.app_settings_service import AppSettingsService
+from app.services.auth_service_client import (
+    AuthServiceClient,
+    ForwardedResponse,
+    auth_service_enabled,
+)
+from app.services.auth_service_tokens import is_auth_service_token
 from app.utils.async_io import run_sync
+from app.utils.auth_cookies import (
+    AUTH_COOKIE_NAME,
+    clear_session_cookies,
+    new_csrf_token,
+    set_auth_cookie,
+    set_csrf_cookie,
+    set_forwarded_cookie,
+)
 
+
+logger = logging.getLogger(__name__)
 
 mode_router = APIRouter(tags=["auth-v2"])
+router = APIRouter(prefix="/auth-v2", tags=["auth-v2"])
+
+PROXY_PREFIX = "/auth-v2"
+REFRESH_COOKIE_NAME = "refresh_token"
+_FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
+
+
+def get_auth_service_client() -> AuthServiceClient:
+    return AuthServiceClient()
 
 
 @mode_router.get("/auth-mode", response_model=AuthModeResponse)
@@ -26,3 +66,125 @@ async def auth_mode(
     Otherwise use the existing ``/auth/*`` routes.
     """
     return AuthModeResponse(use_auth_service=await run_sync(service.use_auth_service))
+
+
+@router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def forward_to_auth_service(
+    path: str,
+    request: Request,
+    client: AuthServiceClient = Depends(get_auth_service_client),
+) -> Response:
+    if not auth_service_enabled():
+        return _error(503, "AUTH_SERVICE_DISABLED", "The auth service is not set up")
+
+    body = await request.body()
+    try:
+        forwarded = await run_sync(
+            client.forward,
+            request.method,
+            f"/auth/{path}",
+            params=list(request.query_params.multi_items()),
+            body=body or None,
+            headers=_outgoing_headers(request),
+        )
+    except requests.Timeout:
+        logger.warning("Auth service timed out on %s /auth/%s", request.method, path)
+        return _error(504, "AUTH_SERVICE_TIMEOUT", "The auth service took too long to answer")
+    except requests.RequestException as exc:
+        logger.warning("Auth service unreachable on %s /auth/%s: %s", request.method, path, exc)
+        return _error(502, "AUTH_SERVICE_UNAVAILABLE", "The auth service could not be reached")
+
+    payload = _json_body(forwarded)
+    access_token = None
+    if 200 <= forwarded.status_code < 300 and isinstance(payload, dict):
+        token = payload.get("access_token")
+        if isinstance(token, str) and token:
+            access_token = token
+
+    csrf_token = None
+    if access_token and isinstance(payload, dict):
+        csrf_token = new_csrf_token()
+        payload["csrf_token"] = csrf_token
+        response: Response = JSONResponse(content=payload, status_code=forwarded.status_code)
+    else:
+        response = Response(
+            content=forwarded.body,
+            status_code=forwarded.status_code,
+            media_type=forwarded.content_type,
+        )
+
+    _copy_cookies(forwarded.set_cookies, response)
+    if access_token:
+        set_auth_cookie(response, access_token)
+        set_csrf_cookie(response, token=csrf_token)
+    if path.strip("/") == "logout":
+        clear_session_cookies(response)
+    return response
+
+
+def _outgoing_headers(request: Request) -> dict[str, str]:
+    headers = {
+        name: request.headers[name] for name in _FORWARDED_HEADERS if name in request.headers
+    }
+    authorization = request.headers.get("authorization")
+    if not authorization:
+        # Cookie-only browsers: hand over the session cookie when it holds an
+        # auth service token (a Firebase session cookie is never sent on).
+        cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+        if cookie_token and is_auth_service_token(cookie_token):
+            authorization = f"Bearer {cookie_token}"
+    if authorization:
+        headers["Authorization"] = authorization
+
+    refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    if refresh:
+        headers["Cookie"] = f"{REFRESH_COOKIE_NAME}={refresh}"
+
+    if request.client and request.client.host:
+        forwarded_for = request.headers.get("x-forwarded-for")
+        headers["X-Forwarded-For"] = (
+            f"{forwarded_for}, {request.client.host}" if forwarded_for else request.client.host
+        )
+    return headers
+
+
+def _copy_cookies(set_cookie_headers: list[str], response: Response) -> None:
+    for header in set_cookie_headers:
+        parsed: SimpleCookie = SimpleCookie()
+        try:
+            parsed.load(header)
+        except CookieError:
+            logger.warning("Skipping a Set-Cookie header the auth service sent")
+            continue
+        for name, morsel in parsed.items():
+            set_forwarded_cookie(
+                response,
+                name,
+                morsel.value,
+                path=PROXY_PREFIX,
+                max_age=_max_age(morsel["max-age"]),
+                httponly=bool(morsel["httponly"]),
+            )
+
+
+def _max_age(value: str) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _json_body(forwarded: ForwardedResponse) -> Any:
+    if "json" not in (forwarded.content_type or "") or not forwarded.body:
+        return None
+    try:
+        return json.loads(forwarded.body)
+    except ValueError:
+        return None
+
+
+def _error(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": {"code": code, "message": message}},
+    )

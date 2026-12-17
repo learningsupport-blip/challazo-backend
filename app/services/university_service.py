@@ -15,6 +15,7 @@ from app.models.university_model import (
     normalize_college_type,
     university_display_label,
 )
+from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.ids import new_id
 from app.utils.time import now_ist_iso
@@ -38,8 +39,14 @@ class UniversityService:
     collection = "universities"
     batch_collection = "batches"
 
-    def __init__(self, firebase: FirebaseService | None = None):
+    def __init__(
+        self,
+        firebase: FirebaseService | None = None,
+        catalog: AuthServiceClient | None = None,
+    ):
         self.firebase = firebase or FirebaseService()
+        # Universities and batches are managed here; the auth service gets a copy.
+        self.catalog = catalog or AuthServiceClient()
 
     def create_university(
         self,
@@ -63,7 +70,9 @@ class UniversityService:
         if request.total_students is not None:
             document["total_students"] = request.total_students
         self.firebase.set_document(self.collection, university_id, document)
-        return self._to_item(university_id, document)
+        item = self._to_item(university_id, document)
+        self.catalog.push_catalog_item(self.collection, item)
+        return item
 
     def list_universities(self) -> list[dict[str, Any]]:
         """List all universities (name, then location)."""
@@ -161,6 +170,8 @@ class UniversityService:
         university = self.get_university(university_id)
         if not university:
             raise NotFoundError("University not found", code="UNKNOWN_UNIVERSITY")
+        if update:
+            self.catalog.push_catalog_item(self.collection, university)
         return university
 
     def delete_university(self, university_id: str) -> bool:
@@ -170,7 +181,9 @@ class UniversityService:
         for batch in self._batch_documents():
             if batch.get("university_id") == university_id and batch.get("id"):
                 self.firebase.delete_document(self.batch_collection, batch["id"])
+                self.catalog.remove_catalog_item(self.batch_collection, batch["id"])
         self.firebase.delete_document(self.collection, university_id)
+        self.catalog.remove_catalog_item(self.collection, university_id)
         return True
 
     def create_batch(
@@ -194,7 +207,9 @@ class UniversityService:
             "updated_at": now,
         }
         self.firebase.set_document(self.batch_collection, batch_id, document)
-        return self._batch_item(batch_id, document, university_name=university["name"])
+        item = self._batch_item(batch_id, document, university_name=university["name"])
+        self.catalog.push_catalog_item(self.batch_collection, item)
+        return item
 
     def list_batches(self, university_id: str | None = None) -> list[dict[str, Any]]:
         """
@@ -271,6 +286,7 @@ class UniversityService:
         updated = self.get_batch(batch_id)
         if not updated:
             raise NotFoundError("Batch not found", code="UNKNOWN_BATCH")
+        self.catalog.push_catalog_item(self.batch_collection, updated)
         return updated
 
     def delete_batch(self, university_id: str, batch_id: str) -> bool:
@@ -279,6 +295,7 @@ class UniversityService:
         if not batch or batch["university_id"] != university_id:
             return False
         self.firebase.delete_document(self.batch_collection, batch_id)
+        self.catalog.remove_catalog_item(self.batch_collection, batch_id)
         return True
 
     def _batch_documents(self) -> list[dict[str, Any]]:

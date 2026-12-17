@@ -165,9 +165,7 @@ class AuthServiceClient:
             if response.status_code >= 300 and not (
                 method == "DELETE" and response.status_code == 404
             ):
-                logger.warning(
-                    "Catalog %s %s answered %s", method, path, response.status_code
-                )
+                logger.warning("Catalog %s %s answered %s", method, path, response.status_code)
         except Exception as exc:
             logger.warning("Catalog %s %s failed: %s", method, path, exc)
 

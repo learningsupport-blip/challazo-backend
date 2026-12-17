@@ -1,0 +1,703 @@
+"""challazo-auth-service integration, with the auth service mocked."""
+
+from __future__ import annotations
+
+import json
+import time
+from http.cookies import SimpleCookie
+from unittest.mock import MagicMock, patch
+
+import jwt
+import pytest
+import requests
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from app.dependencies import (
+    get_app_settings_service,
+    get_product_service,
+    get_university_service,
+)
+from app.exceptions import AppError, ForbiddenError, InfrastructureError
+from app.main import app
+from app.middleware import auth_middleware
+from app.middleware.auth_middleware import get_super_admin_user
+from app.models.product_model import ProductCreateRequest, ProductUpdateRequest
+from app.models.university_model import BatchCreateRequest, UniversityCreateRequest
+from app.models.user_model import CurrentUser
+from app.routes import auth_v2
+from app.services.app_settings_service import AppSettingsService
+from app.services.auth_mirror_service import AuthMirrorService
+from app.services.auth_service_client import AuthServiceClient, ForwardedResponse
+from app.services.auth_service_tokens import AuthServiceTokenError, AuthServiceTokenVerifier
+from app.services.product_service import ProductService
+from app.services.university_service import UniversityService
+from tests.signup_v2_fakes import FakeFirebase
+
+AUTH_URL = "http://auth.test"
+ISSUER = "challazo-auth-service"
+STUDENT_ID = "6f1c2a8e-0000-4000-8000-000000000001"
+
+
+@pytest.fixture(autouse=True)
+def _auth_env(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", AUTH_URL)
+    monkeypatch.setenv("AUTH_SERVICE_INTERNAL_SECRET", "test-secret")
+    monkeypatch.delenv("AUTH_SERVICE_ISSUER", raising=False)
+    monkeypatch.setenv("COOKIE_SAMESITE", "none")
+    yield
+    app.dependency_overrides.clear()
+
+
+# ----- helpers ---------------------------------------------------------------
+
+
+def _rsa_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _jwk(private_key, kid):
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    return {**jwk, "kid": kid, "use": "sig", "alg": "RS256"}
+
+
+def _token(private_key, kid="k1", **overrides):
+    now = int(time.time())
+    claims = {
+        "sub": STUDENT_ID,
+        "role": "student",
+        "product_id": "prod-1",
+        "product_category": "NIAT",
+        "university_id": "uni-1",
+        "batch_id": "batch-1",
+        "profile_completed": True,
+        "iss": ISSUER,
+        "iat": now,
+        "exp": now + 900,
+        "jti": "jti-1",
+    }
+    claims.update(overrides)
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
+
+
+def _remote_user(**overrides):
+    user = {
+        "id": STUDENT_ID,
+        "first_name": "Asha",
+        "last_name": "Rao",
+        "name": "Asha Rao",
+        "email": "Asha@Example.com",
+        "role": "student",
+        "niat_id": "N123",
+        "mobile_no": "+919876543210",
+        "university_id": "uni-1",
+        "batch_id": "batch-1",
+        "product_id": "prod-1",
+        "product_category": "NIAT",
+        "approval_status": "approved",
+        "profile_completed": True,
+        "is_active": True,
+    }
+    user.update(overrides)
+    return user
+
+
+class FakeAuthClient(AuthServiceClient):
+    """Records calls instead of going over HTTP."""
+
+    def __init__(self, jwks=None, users=None):
+        super().__init__(session=MagicMock())
+        self.jwks = jwks or {"keys": []}
+        self.users = users or {}
+        self.jwks_calls = 0
+        self.user_calls: list[str] = []
+        self.forwarded: list[dict] = []
+        self.reply = ForwardedResponse(status_code=200, body=b"{}", content_type="application/json")
+        self.pushed: list[tuple[str, dict]] = []
+        self.removed: list[tuple[str, str]] = []
+        self.synced: list[dict] = []
+
+    def fetch_jwks(self):
+        self.jwks_calls += 1
+        return self.jwks
+
+    def fetch_user(self, user_id):
+        self.user_calls.append(user_id)
+        return self.users.get(user_id)
+
+    def forward(self, method, path, *, params=None, body=None, headers=None):
+        self.forwarded.append(
+            {"method": method, "path": path, "params": params, "body": body, "headers": headers}
+        )
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+    def push_catalog_item(self, kind, item):
+        self.pushed.append((kind, item))
+
+    def remove_catalog_item(self, kind, item_id):
+        self.removed.append((kind, item_id))
+
+    def sync_catalog(self, catalog):
+        self.synced.append(catalog)
+        return {}
+
+
+def _set_cookies(response) -> dict[str, SimpleCookie]:
+    cookies = {}
+    for header in response.headers.get_list("set-cookie"):
+        parsed: SimpleCookie = SimpleCookie()
+        parsed.load(header)
+        for name, morsel in parsed.items():
+            cookies[name] = morsel
+    return cookies
+
+
+# ----- switch ----------------------------------------------------------------
+
+
+def test_switch_is_off_by_default():
+    service = AppSettingsService(firebase=FakeFirebase())
+    setting = service.get_auth_service_setting()
+    assert setting["use_auth_service"] is False
+    assert setting["auth_service_configured"] is True
+    assert service.use_auth_service() is False
+
+
+def test_switch_cannot_turn_on_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    service = AppSettingsService(firebase=FakeFirebase())
+    with pytest.raises(AppError) as exc:
+        service.set_auth_service_setting(True, "super-1")
+    assert exc.value.code == "AUTH_SERVICE_NOT_CONFIGURED"
+    # Turning it off is always allowed.
+    assert service.set_auth_service_setting(False, "super-1")["use_auth_service"] is False
+
+
+def test_switch_on_and_public_auth_mode(monkeypatch):
+    service = AppSettingsService(firebase=FakeFirebase())
+    saved = service.set_auth_service_setting(True, "super-1")
+    assert saved["use_auth_service"] is True
+    assert saved["updated_by"] == "super-1"
+
+    app.dependency_overrides[get_app_settings_service] = lambda: service
+    client = TestClient(app)
+    assert client.get("/auth-mode").json() == {"use_auth_service": True}
+
+    # The URL going away turns the frontend back to the old login.
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    assert client.get("/auth-mode").json() == {"use_auth_service": False}
+
+
+def test_super_admin_settings_route_refuses_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    service = AppSettingsService(firebase=FakeFirebase())
+    app.dependency_overrides[get_app_settings_service] = lambda: service
+    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
+        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
+    )
+    client = TestClient(app)
+    response = client.put("/super-admin/settings/auth-service", json={"use_auth_service": True})
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
+    assert client.get("/super-admin/settings/auth-service").json()["use_auth_service"] is False
+
+
+# ----- forwarding ------------------------------------------------------------
+
+
+def _proxy_client(fake: FakeAuthClient, mirror=None) -> TestClient:
+    app.dependency_overrides[auth_v2.get_auth_service_client] = lambda: fake
+    app.dependency_overrides[auth_v2.get_auth_mirror] = lambda: mirror or MagicMock()
+    return TestClient(app)
+
+
+def test_forward_returns_503_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    fake = FakeAuthClient()
+    response = _proxy_client(fake).post("/auth-v2/login", json={})
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_DISABLED"
+    assert fake.forwarded == []
+
+
+def test_forward_login_sets_session_and_rewrites_refresh_cookie():
+    access_token = _token(_rsa_key())
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=json.dumps(
+            {
+                "user_id": STUDENT_ID,
+                "role": "student",
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": 900,
+            }
+        ).encode(),
+        content_type="application/json",
+        set_cookies=[
+            "refresh_token=opaque-refresh; Path=/auth; Max-Age=604800; "
+            "Expires=Wed, 24 Dec 2026 10:00:00 GMT; Secure; HttpOnly; SameSite=Lax"
+        ],
+    )
+    mirror = MagicMock()
+    client = _proxy_client(fake, mirror)
+    client.cookies.set("refresh_token", "old-refresh")
+
+    response = client.post(
+        "/auth-v2/login?next=home",
+        json={"email": "a@b.com", "password": "secret12"},
+        headers={"Authorization": "Bearer abc"},
+    )
+
+    assert response.status_code == 200
+    sent = fake.forwarded[0]
+    assert sent["method"] == "POST"
+    assert sent["path"] == "/auth/login"
+    assert sent["params"] == [("next", "home")]
+    assert b'"email"' in sent["body"]
+    assert sent["headers"]["Authorization"] == "Bearer abc"
+    assert sent["headers"]["Cookie"] == "refresh_token=old-refresh"
+
+    body = response.json()
+    assert body["access_token"] == access_token
+    assert body["csrf_token"]
+
+    cookies = _set_cookies(response)
+    assert cookies["refresh_token"].value == "opaque-refresh"
+    assert cookies["refresh_token"]["path"] == "/auth-v2"
+    assert cookies["refresh_token"]["max-age"] == "604800"
+    assert cookies["refresh_token"]["httponly"]
+    assert cookies["refresh_token"]["secure"]
+    assert cookies["refresh_token"]["samesite"].lower() == "none"
+    assert not cookies["refresh_token"]["domain"]
+    assert cookies["access_token"].value == access_token
+    assert cookies["access_token"]["path"] == "/"
+    assert cookies["csrf_token"].value == body["csrf_token"]
+
+    mirror.sync_user.assert_called_once_with(STUDENT_ID)
+
+
+def test_forward_error_passes_through_untouched():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=401,
+        body=b'{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}',
+        content_type="application/json",
+    )
+    response = _proxy_client(fake).post("/auth-v2/login", json={})
+    assert response.status_code == 401
+    assert response.json() == {
+        "code": "INVALID_CREDENTIALS",
+        "message": "Invalid email or password",
+    }
+    assert "access_token" not in _set_cookies(response)
+
+
+def test_forward_refresh_updates_session_cookie_without_mirroring():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=b'{"access_token": "new.token.here", "expires_in": 900}',
+        content_type="application/json",
+    )
+    mirror = MagicMock()
+    response = _proxy_client(fake, mirror).post("/auth-v2/refresh")
+    assert _set_cookies(response)["access_token"].value == "new.token.here"
+    mirror.sync_user.assert_not_called()
+    mirror.save.assert_not_called()
+
+
+def test_forward_profile_complete_mirrors_returned_user():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=(
+            b'{"user": {"id": "' + STUDENT_ID.encode() + b'", "role": "student"},'
+            b' "access_token": "a.b.c"}'
+        ),
+        content_type="application/json",
+    )
+    mirror = MagicMock()
+    _proxy_client(fake, mirror).post("/auth-v2/student-profile/complete", json={})
+    mirror.save.assert_called_once_with({"id": STUDENT_ID, "role": "student"})
+
+
+def test_mirror_failure_does_not_fail_login():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200, body=b'{"access_token": "a.b.c"}', content_type="application/json"
+    )
+    mirror = MagicMock()
+    mirror.sync_user.side_effect = RuntimeError("firestore down")
+    response = _proxy_client(fake, mirror).post("/auth-v2/login", json={})
+    assert response.status_code == 200
+
+
+def test_forward_logout_clears_session_cookies():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=b'{"message":"Logged out successfully"}',
+        content_type="application/json",
+        set_cookies=["refresh_token=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=None"],
+    )
+    response = _proxy_client(fake).post("/auth-v2/logout")
+    cookies = _set_cookies(response)
+    assert cookies["refresh_token"]["max-age"] == "0"
+    assert cookies["refresh_token"]["path"] == "/auth-v2"
+    assert cookies["access_token"]["max-age"] == "0"
+    assert cookies["csrf_token"]["max-age"] == "0"
+
+
+def test_forward_timeout_and_unreachable():
+    fake = FakeAuthClient()
+    fake.reply = requests.Timeout()
+    assert _proxy_client(fake).get("/auth-v2/me").status_code == 504
+    fake.reply = requests.ConnectionError()
+    response = _proxy_client(fake).get("/auth-v2/me")
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
+
+
+def test_cookie_session_token_is_sent_as_bearer_only_for_auth_service_tokens():
+    key = _rsa_key()
+    fake = FakeAuthClient()
+    client = _proxy_client(fake)
+
+    auth_token = _token(key)
+    client.cookies.set("access_token", auth_token)
+    client.get("/auth-v2/me")
+    assert fake.forwarded[-1]["headers"]["Authorization"] == f"Bearer {auth_token}"
+
+    firebase_like = jwt.encode(
+        {"iss": "https://session.firebase.google.com/proj", "sub": "u1"},
+        "test-key-long-enough-for-hs256-ok",
+        algorithm="HS256",
+    )
+    client.cookies.set("access_token", firebase_like)
+    client.get("/auth-v2/me")
+    assert "Authorization" not in fake.forwarded[-1]["headers"]
+
+
+def test_set_cookie_headers_are_read_one_by_one():
+    session = MagicMock()
+    raw = MagicMock()
+    raw.headers.getlist.return_value = ["a=1; Path=/auth", "b=2; Path=/auth"]
+    session.request.return_value = MagicMock(
+        status_code=200, content=b"{}", headers={"Content-Type": "application/json"}, raw=raw
+    )
+    forwarded = AuthServiceClient(session=session).forward("GET", "/auth/me")
+    assert forwarded.set_cookies == ["a=1; Path=/auth", "b=2; Path=/auth"]
+    assert session.request.call_args.args == ("GET", f"{AUTH_URL}/auth/me")
+
+
+# ----- tokens ----------------------------------------------------------------
+
+
+def test_verifier_accepts_valid_token_and_caches_jwks():
+    key = _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    verifier = AuthServiceTokenVerifier(fake)
+    assert verifier.verify(_token(key))["sub"] == STUDENT_ID
+    verifier.verify(_token(key))
+    assert fake.jwks_calls == 1
+
+
+def test_verifier_rejects_expired_wrong_issuer_and_bad_signature():
+    key = _rsa_key()
+    verifier = AuthServiceTokenVerifier(FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}))
+    with pytest.raises(AuthServiceTokenError, match="expired"):
+        verifier.verify(_token(key, exp=int(time.time()) - 10))
+    with pytest.raises(AuthServiceTokenError):
+        verifier.verify(_token(key, iss="someone-else"))
+    with pytest.raises(AuthServiceTokenError):
+        verifier.verify(_token(_rsa_key()))
+
+
+def test_verifier_reloads_jwks_for_unknown_kid():
+    old_key, new_key = _rsa_key(), _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(old_key, "old")]})
+    verifier = AuthServiceTokenVerifier(fake)
+    verifier.verify(_token(old_key, kid="old"))
+
+    fake.jwks = {"keys": [_jwk(new_key, "new")]}
+    verifier._loaded_at = 0  # past the refresh window
+    assert verifier.verify(_token(new_key, kid="new"))["sub"] == STUDENT_ID
+    assert fake.jwks_calls == 2
+
+    # A made-up kid inside the refresh window does not hit the auth service again.
+    with pytest.raises(AuthServiceTokenError, match="Unknown signing key"):
+        verifier.verify(_token(new_key, kid="nope"))
+    assert fake.jwks_calls == 2
+
+
+# ----- get_current_user with both kinds of token -----------------------------
+
+
+def _authenticate(token, firebase, fake):
+    user_service = MagicMock()
+    user_service.firebase = firebase
+    with (
+        patch.object(
+            auth_middleware, "default_verifier", return_value=AuthServiceTokenVerifier(fake)
+        ),
+        patch.object(
+            auth_middleware,
+            "AuthMirrorService",
+            side_effect=lambda firebase: AuthMirrorService(firebase=firebase, client=fake),
+        ),
+    ):
+        return auth_middleware._authenticate_token(token, MagicMock(), user_service)
+
+
+def test_auth_service_token_builds_current_user_from_internal_api():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STUDENT_ID: _remote_user()})
+
+    user = _authenticate(_token(key), firebase, fake)
+
+    assert user.user_id == STUDENT_ID
+    assert user.email == "asha@example.com"
+    assert user.role == "student"
+    assert user.name == "Asha Rao"
+    assert user.product_id == "prod-1"
+    assert user.product_category == "NIAT"
+    assert user.university_id == "uni-1"
+    assert user.batch_id == "batch-1"
+    assert user.approval_status is None  # same as a Firebase student
+    assert user.profile_completed is True
+    assert fake.user_calls == [STUDENT_ID]
+
+    # Next request reads the mirror only.
+    _authenticate(_token(key), firebase, fake)
+    assert fake.user_calls == [STUDENT_ID]
+
+
+def test_auth_service_token_for_staff_is_refused():
+    key = _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    with pytest.raises(ForbiddenError) as exc:
+        _authenticate(_token(key, role="admin"), FakeFirebase(), fake)
+    assert exc.value.code == "AUTH_SERVICE_STUDENTS_ONLY"
+
+
+def test_invalid_auth_service_token_is_401():
+    key = _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    with pytest.raises(HTTPException) as exc:
+        _authenticate(_token(key, exp=int(time.time()) - 5), FakeFirebase(), fake)
+    assert exc.value.status_code == 401
+
+
+def test_unknown_auth_service_user_is_404():
+    key = _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    with pytest.raises(AppError) as exc:
+        _authenticate(_token(key), FakeFirebase(), fake)
+    assert exc.value.status_code == 404
+
+
+def test_firebase_token_still_uses_firebase_even_with_auth_service_on():
+    firebase = MagicMock()
+    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
+    user_service = MagicMock()
+    user_service.get_user.return_value = {"email": "f@b.com", "role": "student", "name": "F"}
+    verifier = MagicMock()
+    token = jwt.encode(
+        {"iss": "https://securetoken.google.com/proj", "sub": "fb-1"},
+        "test-key-long-enough-for-hs256-ok",
+        algorithm="HS256",
+    )
+    with patch.object(auth_middleware, "default_verifier", return_value=verifier):
+        user = auth_middleware._authenticate_token(token, firebase, user_service)
+    assert user.user_id == "fb-1"
+    firebase.verify_auth_token.assert_called_once_with(token, check_revoked=True)
+    verifier.verify.assert_not_called()
+
+
+def test_firebase_flow_unchanged_when_switch_off_and_url_empty(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    firebase = MagicMock()
+    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
+    user_service = MagicMock()
+    user_service.get_user.return_value = {"email": "f@b.com", "role": "admin", "name": "F"}
+    user = auth_middleware._authenticate_token("aaa.bbb.ccc", firebase, user_service)
+    assert user.role == "admin"
+
+    app.dependency_overrides[get_app_settings_service] = lambda: AppSettingsService(
+        firebase=FakeFirebase()
+    )
+    client = TestClient(app)
+    assert client.get("/auth-mode").json() == {"use_auth_service": False}
+    logout = client.post("/auth/logout")
+    assert logout.status_code == 200
+    assert logout.json() == {"message": "Logged out successfully"}
+
+
+# ----- mirror ----------------------------------------------------------------
+
+
+def test_mirror_writes_backend_fields():
+    firebase = FakeFirebase()
+    mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
+    mirror.save(_remote_user())
+    doc = firebase.get_document("users", STUDENT_ID)
+    assert doc["email"] == "asha@example.com"
+    assert doc["first_name"] == "Asha"
+    assert doc["last_name"] == "Rao"
+    assert doc["mobile_number"] == "+919876543210"
+    assert doc["niat_id"] == "N123"
+    assert doc["auth_source"] == "auth_service"
+    assert doc["profile_completed"] is True
+    assert doc["created_at"]
+
+
+def test_mirror_skips_staff_and_firebase_owned_ids():
+    firebase = FakeFirebase()
+    mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
+    assert mirror.save(_remote_user(role="evaluator")) is None
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+    firebase.set_document("users", STUDENT_ID, {"email": "fb@x.com", "role": "student"})
+    mirror.save(_remote_user())
+    assert firebase.get_document("users", STUDENT_ID)["email"] == "fb@x.com"
+
+
+def test_stale_mirror_is_refreshed_from_newer_token():
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(users={STUDENT_ID: _remote_user(profile_completed=False)})
+    mirror = AuthMirrorService(firebase=firebase, client=fake)
+    mirror.sync_user(STUDENT_ID)
+    synced_at = firebase.get_document("users", STUDENT_ID)["auth_synced_at"]
+
+    # Older token than the last sync: trust the mirror.
+    claims = {
+        "sub": STUDENT_ID,
+        "role": "student",
+        "profile_completed": True,
+        "iat": synced_at - 60,
+    }
+    assert mirror.ensure_user(claims)["profile_completed"] is False
+    assert len(fake.user_calls) == 1
+
+    # Newer token that disagrees: fetch again.
+    fake.users[STUDENT_ID] = _remote_user(profile_completed=True)
+    claims["iat"] = synced_at + 60
+    assert mirror.ensure_user(claims)["profile_completed"] is True
+    assert len(fake.user_calls) == 2
+
+
+# ----- catalog ---------------------------------------------------------------
+
+
+def test_product_changes_are_sent_to_auth_service():
+    fake = FakeAuthClient()
+    service = ProductService(firebase=FakeFirebase(), catalog=fake)
+    product = service.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
+    service.update_product(product["id"], ProductUpdateRequest(name="Academy Plus"))
+    service.delete_product(product["id"])
+
+    assert [kind for kind, _ in fake.pushed] == ["products", "products"]
+    assert fake.pushed[1][1]["name"] == "Academy Plus"
+    assert fake.removed == [("products", product["id"])]
+
+
+def test_university_and_batch_changes_are_sent():
+    fake = FakeAuthClient()
+    service = UniversityService(firebase=FakeFirebase(), catalog=fake)
+    uni = service.create_university(
+        UniversityCreateRequest(name="NIAT Hyd", location="Hyderabad", college_type="NIAT"),
+        "admin-1",
+    )
+    batch = service.create_batch(
+        uni["id"], BatchCreateRequest(name="2026", total_students=100), "admin-1"
+    )
+    service.delete_university(uni["id"])
+
+    assert [kind for kind, _ in fake.pushed] == ["universities", "batches"]
+    assert fake.removed == [("batches", batch["id"]), ("universities", uni["id"])]
+
+
+def test_catalog_failure_does_not_fail_the_change():
+    session = MagicMock()
+    session.request.side_effect = requests.ConnectionError("down")
+    service = ProductService(firebase=FakeFirebase(), catalog=AuthServiceClient(session=session))
+    product = service.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
+    assert service.get_product(product["id"])
+    call = session.request.call_args
+    assert call.args == ("PUT", f"{AUTH_URL}/internal/catalog/products/{product['id']}")
+    assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
+
+
+def test_catalog_is_skipped_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    session = MagicMock()
+    service = ProductService(firebase=FakeFirebase(), catalog=AuthServiceClient(session=session))
+    service.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
+    session.request.assert_not_called()
+
+
+def _sync_client(fake: FakeAuthClient) -> TestClient:
+    firebase = FakeFirebase()
+    products = ProductService(firebase=firebase, catalog=fake)
+    universities = UniversityService(firebase=firebase, catalog=fake)
+    products.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
+    uni = universities.create_university(
+        UniversityCreateRequest(name="NIAT Hyd", location="Hyderabad", college_type="NIAT"),
+        "admin-1",
+    )
+    universities.create_batch(
+        uni["id"], BatchCreateRequest(name="2026", total_students=100), "admin-1"
+    )
+    app.dependency_overrides[get_product_service] = lambda: products
+    app.dependency_overrides[get_university_service] = lambda: universities
+    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
+        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
+    )
+    return TestClient(app)
+
+
+def test_sync_catalog_sends_full_lists():
+    fake = FakeAuthClient()
+    response = _sync_client(fake).post("/admin/auth-service/sync-catalog")
+    assert response.status_code == 200
+    assert response.json()["products"] == 1
+    assert response.json()["universities"] == 1
+    assert response.json()["batches"] == 1
+    sent = fake.synced[0]
+    assert sent["products"][0]["name"] == "Academy"
+    assert sent["batches"][0]["name"] == "2026"
+
+
+def test_sync_catalog_errors(monkeypatch):
+    fake = FakeAuthClient()
+    client = _sync_client(fake)
+
+    fake.sync_catalog = MagicMock(side_effect=InfrastructureError("Catalog sync failed with 500"))
+    response = client.post("/admin/auth-service/sync-catalog")
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
+
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    response = client.post("/admin/auth-service/sync-catalog")
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
+
+
+def test_sync_catalog_client_posts_with_secret_and_raises_on_failure():
+    session = MagicMock()
+    session.request.return_value = MagicMock(status_code=200, content=b"")
+    client = AuthServiceClient(session=session)
+    client.sync_catalog({"products": [], "universities": [], "batches": []})
+    call = session.request.call_args
+    assert call.args == ("POST", f"{AUTH_URL}/internal/catalog/sync")
+    assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
+
+    session.request.side_effect = requests.Timeout()
+    with pytest.raises(InfrastructureError):
+        client.sync_catalog({"products": [], "universities": [], "batches": []})

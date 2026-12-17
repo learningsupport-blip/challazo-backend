@@ -248,6 +248,8 @@ Shared collections and Gemini/GCS clients live on `SubmissionServiceBase`.
 3. Verify JWT (shape + project `aud`, then Admin SDK).
 4. Load `users/{uid}`. A valid Firebase token **without** a Firestore user → 404.
 
+A token whose `iss` is `AUTH_SERVICE_ISSUER` comes from challazo-auth-service instead. It is checked as RS256 against the auth service JWKS (cached, reloaded on an unknown `kid`), then the user is read from the Firestore mirror `users/{id}`, filled from `GET /internal/users/{id}` when missing or older than the token. Students only (`403 AUTH_SERVICE_STUDENTS_ONLY`). Both kinds are accepted whatever the switch says. `CurrentUser` has the same fields for both.
+
 | Dependency | Rule |
 |------------|------|
 | `get_current_user` | Authenticated |
@@ -335,6 +337,10 @@ Unauthenticated. Same `verification_sessions` collection with `purpose: "passwor
 
 Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 
+### Auth service (students, dev)
+
+Super Admin switch `app_settings/auth_service.use_auth_service` (default false; refused while `AUTH_SERVICE_URL` is empty). The SPA reads `GET /auth-mode` and, when true, signs students up and in through `/auth-v2/{path}`, which `routes/auth_v2.py` forwards to `AUTH_SERVICE_URL/auth/{path}`. The refresh cookie is re-issued under `Path=/auth-v2`; a forwarded `access_token` also sets the normal `access_token` and `csrf_token` cookies, so the rest of the SPA is unchanged. After login, register complete and profile complete the student is mirrored to `users/{id}` (`auth_source: "auth_service"`). Products, universities and batches stay owned here; `ProductService` and `UniversityService` send each change to the auth service `/internal/catalog/*` (best effort), and `POST /admin/auth-service/sync-catalog` sends the full lists.
+
 ---
 
 ## 8. Data stores
@@ -343,7 +349,7 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 
 | Collection | Document | Purpose |
 |------------|----------|---------|
-| `users` | Firebase uid | Profile, `role` (`super_admin`, `admin`, `evaluator`, `student`, `custom`), `custom_role_id`, `approval_status`. Student Management pages with `GET /admin/users?page=1&page_size=15&role=student&q=`. An optional `university_id` keeps only that college, an optional `product_id` keeps only that product, and `total` is the filtered count. An unknown or malformed id is 400. `GET /admin/users/export` downloads that same filtered list as one UTF-8 CSV. Omitting `page` still returns the full non-admin array. `GET /admin/overview` returns the Overview counts and the newest five pending evaluators. |
+| `users` | Firebase uid, or the auth service id for `auth_source: "auth_service"` | Profile, `role` (`super_admin`, `admin`, `evaluator`, `student`, `custom`), `custom_role_id`, `approval_status`. Student Management pages with `GET /admin/users?page=1&page_size=15&role=student&q=`. An optional `university_id` keeps only that college, an optional `product_id` keeps only that product, and `total` is the filtered count. An unknown or malformed id is 400. `GET /admin/users/export` downloads that same filtered list as one UTF-8 CSV. Omitting `page` still returns the full non-admin array. `GET /admin/overview` returns the Overview counts and the newest five pending evaluators. |
 | `roles` | role slug (`admin`, `student`, `theme-editor`) | Named roles and their permission keys. The built-in Admin and Student roles are seeded and cannot be edited. A custom role's document id is its name slug. Custom users store `role=custom` and `custom_role_id`. Assigning the Admin role stores `role=admin`. |
 
 `DELETE /admin/access/users/{id}` removes an Admin or custom-role login from Firestore and Firebase Auth. A Super Admin account cannot be deleted.
@@ -366,7 +372,7 @@ Register complete endpoints reject reset sessions (`PURPOSE_MISMATCH`).
 | `evaluation_requirements` | requirement id | Rubric / form fields |
 | `ai_evaluation_prompts` | prompt key | Gemini prompt templates |
 | `ai_evaluation_metric_scoring` | scoring id | Metric scoring config |
-| `app_settings` | `security`, `registration` | Profile Password, and email/mobile OTP toggles |
+| `app_settings` | `security`, `registration`, `auth_service` | Profile Password, email/mobile OTP toggles, and the auth service switch |
 | `mail` | message id | Optional Trigger Email queue |
 
 Firestore is not schema-enforced. Pydantic models validate **API** payloads; stored docs are dicts.

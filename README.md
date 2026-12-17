@@ -158,6 +158,17 @@ Field errors: `PRODUCT_ID_REQUIRED`, `PRODUCT_INACTIVE`, `PRODUCT_NOT_SELECTABLE
 
 Existing students are put on a product with `python scripts/migrate_signup_v2.py` (dry run; add `--apply` to write).
 
+### Auth service (students, dev only for now)
+
+The separate challazo-auth-service can run next to the login above. Nothing is removed: every `/auth/*` route works as before.
+
+- **Switch.** Super Admin `PUT /super-admin/settings/auth-service` with `{ "use_auth_service": true }`. The frontend reads `GET /auth-mode` on startup (no login) and uses `/auth-v2/*` when it is true, `/auth/*` otherwise. The switch cannot be turned on while `AUTH_SERVICE_URL` is empty (`400 AUTH_SERVICE_NOT_CONFIGURED`), and `GET /auth-mode` reports false whenever the URL is empty.
+- **Forwarding.** `/auth-v2/{path}` is sent to `AUTH_SERVICE_URL/auth/{path}` with the method, query, body, `Authorization` header and `refresh_token` cookie. The answer comes back with its status and body. The auth service's `refresh_token` cookie is re-issued on this domain with `Path=/auth-v2` and the same SameSite/Secure rules as the session cookie. A cookie-only browser gets its `access_token` cookie sent on as `Authorization: Bearer` when it holds an auth service token. Errors: `503 AUTH_SERVICE_DISABLED` (no URL), `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT`. Timeouts: 3 s to connect, 15 s to answer.
+- **Session cookie.** When a forwarded answer contains `access_token` (login, register complete, refresh, profile complete), the usual `access_token` and `csrf_token` cookies are set and `csrf_token` is added to the JSON body, like `POST /auth/login`. `/auth-v2/logout` clears them. The auth service token lasts 15 minutes: on a `401`, call `POST /auth-v2/refresh` and retry.
+- **Tokens.** `get_current_user` accepts both kinds, whatever the switch says. A token whose `iss` is `AUTH_SERVICE_ISSUER` is checked as RS256 against `AUTH_SERVICE_URL/.well-known/jwks.json` (cached; reloaded when the key id is unknown, at most every 30 s), with `exp` and `iss`. Anything else goes to Firebase exactly as before. Only students are accepted from the auth service (`403 AUTH_SERVICE_STUDENTS_ONLY`).
+- **Firestore mirror.** An auth service student gets `users/{id}` with the same id: `email`, `name`, `first_name`, `last_name`, `role`, `product_id`, `product_category`, `university_id`, `batch_id`, `niat_id`, `mobile_number`, `profile_completed`, `approval_status`, plus `auth_source: "auth_service"` and `auth_synced_at`. It is written after login, register complete and profile complete, and on any request where the document is missing or a newer token disagrees with it (read from `GET /internal/users/{id}`). A document that belongs to a Firebase account is never overwritten.
+- **Catalog.** Products, universities and batches stay managed here. Every create, update and delete is sent to the auth service with `X-Internal-Secret`: `PUT /internal/catalog/{products|universities|batches}/{id}` with the item, `DELETE` for removals. A failed call is logged and the change still succeeds. Super Admin `POST /admin/auth-service/sync-catalog` sends `{ "products", "universities", "batches" }` (full lists) to `POST /internal/catalog/sync`.
+
 ### Password reset
 
 1. `POST /auth/forgot-password/start` — `{ "email" }`.
@@ -200,6 +211,8 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 | `POST` | `/auth/forgot-password/start` | Start password reset |
 | `POST` | `/auth/forgot-password/reset` | Set a new password |
 | `GET` | `/products` | Active products for the sign-up dropdown (never General) |
+| `GET` | `/auth-mode` | `{ "use_auth_service": bool }`: which login the frontend uses |
+| any | `/auth-v2/{path}` | Forwarded to the auth service (see Auth service above) |
 
 ### Signed-in user — `/auth`
 
@@ -364,7 +377,8 @@ Direct browser upload needs GCS CORS that includes the frontend origin. The buck
 | `/admin/access/users` | super admin | Staff logins: list, create, patch, delete |
 | `/admin/access/logs` | super admin | Activity log, paginated |
 | `/admin/access/observation` | super admin | Observation summary |
-| `/super-admin/settings` | super admin | App settings, profile password, per-role verification, hackathon delete, database reset |
+| `/super-admin/settings` | super admin | App settings, profile password, per-role verification, auth service switch (`/auth-service`), hackathon delete, database reset |
+| `/admin/auth-service/sync-catalog` | super admin | Send all products, universities and batches to the auth service |
 
 `POST /super-admin/settings/reset-database` and hackathon delete remove Firestore data for that action. Treat them as production-destructive.
 
@@ -414,6 +428,9 @@ Required before startup:
 | `OTP_PEPPER` | `FIREBASE_PROJECT_ID` | Hash pepper for email OTPs |
 | `OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` | Per inbox |
 | `OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` | Shared campus NAT. `0` disables the IP cap |
+| `AUTH_SERVICE_URL` | empty (off) | challazo-auth-service base URL. Empty turns `/auth-v2`, auth service tokens and catalog sync off |
+| `AUTH_SERVICE_INTERNAL_SECRET` | — | Sent as `X-Internal-Secret`. Same value as the auth service's `INTERNAL_API_SECRET` |
+| `AUTH_SERVICE_ISSUER` | `challazo-auth-service` | Expected `iss` of auth service tokens |
 
 Brevo (production email): `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the SMTP key), and `SMTP_FROM` set to a verified sender. `SMTP_FROM_NAME` defaults to `Challazo`.
 
@@ -437,8 +454,9 @@ Cloud Build substitutions (override per trigger):
 | `_GITHUB_AI_EVALUATION_URL` | GitHub analyser URL |
 | `_OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` |
 | `_OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` |
+| `_AUTH_SERVICE_URL` | empty, so production stays off. Set it on the dev trigger |
 
-Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`.
+Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`. When `_AUTH_SERVICE_URL` is set, `INTERNAL_API_SECRET` is also mounted as `AUTH_SERVICE_INTERNAL_SECRET`, so that secret must exist in the project.
 
 The image does not contain `.env`. Production config is Secret Manager plus `--set-env-vars` in `cloudbuild.yaml`.
 

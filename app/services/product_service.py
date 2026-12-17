@@ -22,6 +22,7 @@ from app.models.product_model import (
     ProductCreateRequest,
     ProductUpdateRequest,
 )
+from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.ids import new_id
 from app.utils.time import now_ist_iso
@@ -49,8 +50,14 @@ def normalize_product_category(value: Any) -> ProductCategory | None:
 class ProductService:
     collection = PRODUCTS
 
-    def __init__(self, firebase: FirebaseService | None = None):
+    def __init__(
+        self,
+        firebase: FirebaseService | None = None,
+        catalog: AuthServiceClient | None = None,
+    ):
         self.firebase = firebase or FirebaseService()
+        # Products are managed here; the auth service gets a copy.
+        self.catalog = catalog or AuthServiceClient()
 
     # ----- reads -----------------------------------------------------------
 
@@ -144,7 +151,9 @@ class ProductService:
             "updated_at": now,
         }
         self.firebase.set_document(PRODUCTS, product_id, document)
-        return self._to_item(product_id, document)
+        item = self._to_item(product_id, document)
+        self.catalog.push_catalog_item(PRODUCTS, item)
+        return item
 
     def update_product(self, product_id: str, request: ProductUpdateRequest) -> dict[str, Any]:
         existing = self.require_product(product_id)
@@ -187,7 +196,9 @@ class ProductService:
 
         fields["updated_at"] = now_ist_iso()
         self.firebase.update_document(PRODUCTS, product_id, fields)
-        return self.require_product(product_id)
+        updated = self.require_product(product_id)
+        self.catalog.push_catalog_item(PRODUCTS, updated)
+        return updated
 
     def delete_product(self, product_id: str) -> None:
         product = self.require_product(product_id)
@@ -202,6 +213,7 @@ class ProductService:
                 code="PRODUCT_HAS_USERS",
             )
         self.firebase.delete_document(PRODUCTS, product_id)
+        self.catalog.remove_catalog_item(PRODUCTS, product_id)
 
     def seed_defaults(self) -> list[str]:
         """Create the default products that are missing (by name). Returns created names."""

@@ -14,7 +14,9 @@ from typing import Any
 
 from google.cloud import storage
 
+from app.exceptions import BadRequestError
 from app.models.settings_model import RESET_CONFIRM_PHRASE
+from app.services.auth_service_client import auth_service_enabled
 from app.services.email_service import MAIL_COLLECTION
 from app.services.evaluation_routing import (
     COMPANY_KEY,
@@ -81,6 +83,7 @@ AI_PROMPT_DOCUMENT_IDS: tuple[str, ...] = ("checklist", "analyze_video")
 SETTINGS_COLLECTION = "app_settings"
 SETTINGS_DOC_ID = "security"
 REGISTRATION_DOC_ID = "registration"
+AUTH_SERVICE_DOC_ID = "auth_service"
 _VERIFICATION_ROLE_KEYS = ("student", "evaluator", "application_access")
 _REGISTRATION_ROLES = ("student", "evaluator", "admin", "custom")
 _BOTH_ON = {
@@ -359,6 +362,40 @@ class AppSettingsService:
             "scope": "Video AI analysis. GitHub AI evaluation stays on this API.",
             "workers": workers,
         }
+
+    def get_auth_service_setting(self) -> dict[str, Any]:
+        """Super Admin switch for the new auth service. Off when the document is missing."""
+        doc = self.firebase.get_document(SETTINGS_COLLECTION, AUTH_SERVICE_DOC_ID) or {}
+        return {
+            "use_auth_service": doc.get("use_auth_service") is True,
+            "auth_service_configured": auth_service_enabled(),
+            "updated_at": doc.get("updated_at"),
+            "updated_by": doc.get("updated_by"),
+        }
+
+    def set_auth_service_setting(self, use_auth_service: bool, updated_by: str) -> dict[str, Any]:
+        if use_auth_service and not auth_service_enabled():
+            raise BadRequestError(
+                "AUTH_SERVICE_URL is not set on this server",
+                code="AUTH_SERVICE_NOT_CONFIGURED",
+            )
+        now = now_ist_iso()
+        existing = self.firebase.get_document(SETTINGS_COLLECTION, AUTH_SERVICE_DOC_ID) or {}
+        self.firebase.set_document(
+            SETTINGS_COLLECTION,
+            AUTH_SERVICE_DOC_ID,
+            {
+                "use_auth_service": use_auth_service,
+                "created_at": existing.get("created_at") or now,
+                "updated_at": now,
+                "updated_by": updated_by,
+            },
+        )
+        return self.get_auth_service_setting()
+
+    def use_auth_service(self) -> bool:
+        """What the frontend should use. Stays off while AUTH_SERVICE_URL is empty."""
+        return auth_service_enabled() and self.get_auth_service_setting()["use_auth_service"]
 
     def get_registration_config(self) -> dict[str, Any]:
         """Per-role email and mobile flags. A missing document leaves every channel on."""

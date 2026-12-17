@@ -8,8 +8,14 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 
-from app.exceptions import AppError, http_exception_from_value_error
-from app.dependencies import get_user_service
+from app.exceptions import (
+    AppError,
+    BadRequestError,
+    InfrastructureError,
+    http_exception_from_app_error,
+    http_exception_from_value_error,
+)
+from app.dependencies import get_product_service, get_university_service, get_user_service
 from app.middleware.auth_middleware import get_admin_user, get_super_admin_user
 from app.models.user_model import (
     AdminOverviewResponse,
@@ -18,6 +24,9 @@ from app.models.user_model import (
     UserResponse,
     UserUpdate,
 )
+from app.services.auth_service_client import AuthServiceCallError, auth_service_enabled
+from app.services.product_service import ProductService
+from app.services.university_service import UniversityService
 from app.services.user_service import UserService
 from app.utils.async_io import run_sync
 
@@ -400,7 +409,55 @@ async def delete_student(
 
     Deletes the Firestore profile and the Firebase Auth login. The student
     cannot sign in again with that account.
+
+    A student from the auth service is deleted there first. When that fails
+    nothing is deleted: 503 AUTH_SERVICE_DISABLED, 502 AUTH_SERVICE_UNAVAILABLE,
+    504 AUTH_SERVICE_TIMEOUT or 502 AUTH_SERVICE_DELETE_FAILED.
     """
     _ = super_admin
-    await run_sync(user_service.delete_student_account, user_id)
+    try:
+        await run_sync(user_service.delete_student_account, user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return {"message": "User deleted successfully"}
+
+
+@router.post("/auth-service/sync-catalog", status_code=200)
+async def sync_auth_service_catalog(
+    super_admin: CurrentUser = Depends(get_super_admin_user),
+    products: ProductService = Depends(get_product_service),
+    universities: UniversityService = Depends(get_university_service),
+) -> dict:
+    """
+    Send every product, university and batch to the auth service.
+
+    Single edits are already sent one by one; use this to fill the auth service
+    the first time or after a failed call. ``400 AUTH_SERVICE_NOT_CONFIGURED``
+    when ``AUTH_SERVICE_URL`` is empty, ``502 AUTH_SERVICE_SYNC_FAILED`` when
+    the auth service refuses or cannot be reached.
+    """
+    _ = super_admin
+    if not auth_service_enabled():
+        raise BadRequestError(
+            "AUTH_SERVICE_URL is not set on this server",
+            code="AUTH_SERVICE_NOT_CONFIGURED",
+        )
+    catalog = {
+        "products": await run_sync(products.list_products),
+        "universities": await run_sync(universities.list_universities),
+        "batches": await run_sync(universities.list_batches),
+    }
+    try:
+        await run_sync(products.catalog.sync_catalog, catalog)
+    except InfrastructureError as exc:
+        logger.warning("Catalog sync failed: %s", exc.detail)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "AUTH_SERVICE_SYNC_FAILED", "message": exc.detail},
+        ) from exc
+    return {
+        "message": "Catalog sent to the auth service",
+        "products": len(catalog["products"]),
+        "universities": len(catalog["universities"]),
+        "batches": len(catalog["batches"]),
+    }

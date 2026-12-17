@@ -230,3 +230,25 @@ class EvaluationRoutingUpdate(BaseModel):
     mode: Optional[Literal["personal", "company", "both"]] = None
     personal_share: int = Field(..., ge=0, le=20)
     company_share: int = Field(..., ge=0, le=20)
+
+
+class AuthServiceSettingUpdate(BaseModel):
+    """Turn the new auth service on or off for the frontend."""
+
+    use_auth_service: bool
+
+
+class AuthServiceSettingResponse(BaseModel):
+    use_auth_service: bool = False
+    auth_service_configured: bool = Field(
+        False,
+        description="False while AUTH_SERVICE_URL is empty. The switch cannot be turned on then.",
+    )
+    updated_at: Optional[str] = None
+    updated_by: Optional[str] = None
+
+
+class AuthModeResponse(BaseModel):
+    """GET /auth-mode: which sign-up and login the frontend should use."""
+
+    use_auth_service: bool = False

@@ -17,13 +17,15 @@ import logging
 from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
+import jwt
 import requests
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
-from app.dependencies import get_app_settings_service
+from app.dependencies import get_app_settings_service, get_firebase
 from app.models.settings_model import AuthModeResponse
 from app.services.app_settings_service import AppSettingsService
+from app.services.auth_mirror_service import AuthMirrorService
 from app.services.auth_service_client import (
     AuthServiceClient,
     ForwardedResponse,
@@ -49,10 +51,18 @@ router = APIRouter(prefix="/auth-v2", tags=["auth-v2"])
 PROXY_PREFIX = "/auth-v2"
 REFRESH_COOKIE_NAME = "refresh_token"
 _FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
+# Answers after which users/{id} is created or refreshed.
+MIRROR_PATHS = frozenset(
+    {"login", "register/complete", "student-profile/complete", "profile/complete"}
+)
 
 
 def get_auth_service_client() -> AuthServiceClient:
     return AuthServiceClient()
+
+
+def get_auth_mirror(request: Request) -> AuthMirrorService:
+    return AuthMirrorService(firebase=get_firebase(request))
 
 
 @mode_router.get("/auth-mode", response_model=AuthModeResponse)
@@ -73,6 +83,7 @@ async def forward_to_auth_service(
     path: str,
     request: Request,
     client: AuthServiceClient = Depends(get_auth_service_client),
+    mirror: AuthMirrorService = Depends(get_auth_mirror),
 ) -> Response:
     if not auth_service_enabled():
         return _error(503, "AUTH_SERVICE_DISABLED", "The auth service is not set up")
@@ -101,6 +112,9 @@ async def forward_to_auth_service(
         if isinstance(token, str) and token:
             access_token = token
 
+    if access_token and path.strip("/") in MIRROR_PATHS:
+        await run_sync(_mirror_after_auth, mirror, payload, access_token)
+
     csrf_token = None
     if access_token and isinstance(payload, dict):
         csrf_token = new_csrf_token()
@@ -120,6 +134,20 @@ async def forward_to_auth_service(
     if path.strip("/") == "logout":
         clear_session_cookies(response)
     return response
+
+
+def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: str) -> None:
+    """Create or update ``users/{id}``. A failure is logged; the login still succeeds."""
+    try:
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if isinstance(user, dict) and user.get("id"):
+            mirror.save(user)
+            return
+        user_id = jwt.decode(access_token, options={"verify_signature": False}).get("sub")
+        if user_id:
+            mirror.sync_user(str(user_id))
+    except Exception:
+        logger.exception("Could not mirror the auth service user")
 
 
 def _outgoing_headers(request: Request) -> dict[str, str]:

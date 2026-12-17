@@ -1,0 +1,161 @@
+"""
+HTTP client for challazo-auth-service.
+
+Everything is off while ``AUTH_SERVICE_URL`` is empty. The internal API is
+called with the ``X-Internal-Secret`` header.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any
+
+import requests
+
+from app.exceptions import InfrastructureError
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_ISSUER = "challazo-auth-service"
+INTERNAL_SECRET_HEADER = "X-Internal-Secret"
+
+# (connect, read) seconds.
+FORWARD_TIMEOUT = (3.05, 15)
+INTERNAL_TIMEOUT = (3.05, 5)
+CATALOG_SYNC_TIMEOUT = (3.05, 30)
+
+CATALOG_KINDS = ("products", "universities", "batches")
+
+
+def auth_service_url() -> str:
+    return os.getenv("AUTH_SERVICE_URL", "").strip().rstrip("/")
+
+
+def auth_service_enabled() -> bool:
+    return bool(auth_service_url())
+
+
+def auth_service_issuer() -> str:
+    return os.getenv("AUTH_SERVICE_ISSUER", "").strip() or DEFAULT_ISSUER
+
+
+class AuthServiceClient:
+    def __init__(self, session: Any = None):
+        self.session = session or requests
+
+    @property
+    def enabled(self) -> bool:
+        return auth_service_enabled()
+
+    def forward(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: list[tuple[str, str]] | None = None,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> requests.Response:
+        """Send one request on to the auth service as it came in."""
+        return self.session.request(
+            method,
+            f"{auth_service_url()}/{path.lstrip('/')}",
+            params=params,
+            data=body,
+            headers=headers or {},
+            timeout=FORWARD_TIMEOUT,
+            allow_redirects=False,
+        )
+
+    def fetch_jwks(self) -> dict[str, Any]:
+        response = self.session.get(
+            f"{auth_service_url()}/.well-known/jwks.json",
+            timeout=INTERNAL_TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def fetch_user(self, user_id: str) -> dict[str, Any] | None:
+        """``GET /internal/users/{id}``. None when the auth service does not know the id."""
+        try:
+            response = self.session.get(
+                f"{auth_service_url()}/internal/users/{user_id}",
+                headers=self._internal_headers(),
+                timeout=INTERNAL_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise InfrastructureError(f"Auth service is unreachable: {exc}") from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise InfrastructureError(
+                f"Auth service user lookup failed with {response.status_code}"
+            )
+        return response.json()
+
+    # ----- catalog ---------------------------------------------------------
+
+    def push_catalog_item(self, kind: str, item: dict[str, Any]) -> None:
+        """Create or update one product, university or batch. Never raises."""
+        if not self.enabled or not item.get("id"):
+            return
+        self._send_catalog("PUT", f"/internal/catalog/{kind}/{item['id']}", item)
+
+    def remove_catalog_item(self, kind: str, item_id: str) -> None:
+        """Delete one product, university or batch. Never raises."""
+        if not self.enabled or not item_id:
+            return
+        self._send_catalog("DELETE", f"/internal/catalog/{kind}/{item_id}", None)
+
+    def sync_catalog(self, catalog: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+        """Send the full lists. Raises InfrastructureError when the call fails."""
+        try:
+            response = self.session.request(
+                "POST",
+                f"{auth_service_url()}/internal/catalog/sync",
+                data=_to_json(catalog),
+                headers={**self._internal_headers(), "Content-Type": "application/json"},
+                timeout=CATALOG_SYNC_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise InfrastructureError(f"Auth service is unreachable: {exc}") from exc
+        if response.status_code >= 300:
+            raise InfrastructureError(f"Catalog sync failed with {response.status_code}")
+        try:
+            return response.json() if response.content else {}
+        except ValueError:
+            return {}
+
+    def _send_catalog(self, method: str, path: str, item: dict[str, Any] | None) -> None:
+        headers = self._internal_headers()
+        data = None
+        if item is not None:
+            headers["Content-Type"] = "application/json"
+            data = _to_json(item)
+        try:
+            response = self.session.request(
+                method,
+                f"{auth_service_url()}{path}",
+                data=data,
+                headers=headers,
+                timeout=INTERNAL_TIMEOUT,
+            )
+            if response.status_code >= 300 and not (
+                method == "DELETE" and response.status_code == 404
+            ):
+                logger.warning(
+                    "Catalog %s %s answered %s", method, path, response.status_code
+                )
+        except Exception as exc:
+            logger.warning("Catalog %s %s failed: %s", method, path, exc)
+
+    @staticmethod
+    def _internal_headers() -> dict[str, str]:
+        return {INTERNAL_SECRET_HEADER: os.getenv("AUTH_SERVICE_INTERNAL_SECRET", "")}
+
+
+def _to_json(value: Any) -> bytes:
+    return json.dumps(value, default=str).encode("utf-8")

@@ -13,7 +13,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.models.user_model import CurrentUser
 from app.services.firebase import FirebaseService
 from app.services.access_service import AccessService, permissions_for_request
-from app.services.auth_mirror_service import AuthMirrorService
+from app.services.auth_mirror_service import AuthMirrorService, with_plain_ids
 from app.services.auth_service_tokens import (
     AuthServiceTokenError,
     default_verifier,
@@ -177,7 +177,7 @@ def _authenticate_auth_service_token(token: str, user_service: UserService) -> C
         ) from exc
 
     mirror = AuthMirrorService(firebase=user_service.firebase)
-    user_data = mirror.ensure_user(claims)
+    user_data = with_plain_ids(mirror.ensure_user(claims))
     return _current_user(str(claims["sub"]), user_data, user_service)
 
 

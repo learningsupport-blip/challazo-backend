@@ -28,7 +28,7 @@ from app.models.university_model import BatchCreateRequest, UniversityCreateRequ
 from app.models.user_model import CurrentUser
 from app.routes import auth_v2
 from app.services.app_settings_service import AppSettingsService
-from app.services.auth_mirror_service import AuthMirrorService
+from app.services.auth_mirror_service import AuthMirrorService, plain_id
 from app.services.auth_service_client import AuthServiceClient, ForwardedResponse
 from app.services.auth_service_tokens import AuthServiceTokenError, AuthServiceTokenVerifier
 from app.services.product_service import ProductService
@@ -38,6 +38,13 @@ from tests.signup_v2_fakes import FakeFirebase
 AUTH_URL = "http://auth.test"
 ISSUER = "challazo-auth-service"
 STUDENT_ID = "6f1c2a8e-0000-4000-8000-000000000001"
+# The auth service sends hyphenated UUIDs; Challazo stores them without hyphens.
+PRODUCT_UUID = "faaea390-0f34-5ac6-8034-8e0941f6ba3e"
+UNIVERSITY_UUID = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+BATCH_UUID = "9c5b94b1-35ad-49bb-b118-8e8fc24abf80"
+PRODUCT_ID = "faaea3900f345ac680348e0941f6ba3e"
+UNIVERSITY_ID = "1b9d6bcdbbfd4b2d9b5dab8dfbbd4bed"
+BATCH_ID = "9c5b94b135ad49bbb1188e8fc24abf80"
 
 
 @pytest.fixture(autouse=True)
@@ -67,10 +74,10 @@ def _token(private_key, kid="k1", **overrides):
     claims = {
         "sub": STUDENT_ID,
         "role": "student",
-        "product_id": "prod-1",
+        "product_id": PRODUCT_UUID,
         "product_category": "NIAT",
-        "university_id": "uni-1",
-        "batch_id": "batch-1",
+        "university_id": UNIVERSITY_UUID,
+        "batch_id": BATCH_UUID,
         "profile_completed": True,
         "iss": ISSUER,
         "iat": now,
@@ -91,9 +98,9 @@ def _remote_user(**overrides):
         "role": "student",
         "niat_id": "N123",
         "mobile_no": "+919876543210",
-        "university_id": "uni-1",
-        "batch_id": "batch-1",
-        "product_id": "prod-1",
+        "university_id": UNIVERSITY_UUID,
+        "batch_id": BATCH_UUID,
+        "product_id": PRODUCT_UUID,
         "product_category": "NIAT",
         "approval_status": "approved",
         "profile_completed": True,
@@ -465,10 +472,10 @@ def test_auth_service_token_builds_current_user_from_internal_api():
     assert user.email == "asha@example.com"
     assert user.role == "student"
     assert user.name == "Asha Rao"
-    assert user.product_id == "prod-1"
+    assert user.product_id == PRODUCT_ID
     assert user.product_category == "NIAT"
-    assert user.university_id == "uni-1"
-    assert user.batch_id == "batch-1"
+    assert user.university_id == UNIVERSITY_ID
+    assert user.batch_id == BATCH_ID
     assert user.approval_status is None  # same as a Firebase student
     assert user.profile_completed is True
     assert fake.user_calls == [STUDENT_ID]
@@ -590,6 +597,70 @@ def test_stale_mirror_is_refreshed_from_newer_token():
     claims["iat"] = synced_at + 60
     assert mirror.ensure_user(claims)["profile_completed"] is True
     assert len(fake.user_calls) == 2
+
+
+def test_plain_id_strips_hyphens():
+    assert plain_id(PRODUCT_UUID) == PRODUCT_ID
+    assert plain_id(PRODUCT_ID) == PRODUCT_ID
+    assert plain_id(None) is None
+
+
+def test_mirror_stores_catalog_ids_without_hyphens():
+    firebase = FakeFirebase()
+    AuthMirrorService(firebase=firebase, client=FakeAuthClient()).save(_remote_user())
+    doc = firebase.get_document("users", STUDENT_ID)
+    assert doc["product_id"] == PRODUCT_ID
+    assert doc["university_id"] == UNIVERSITY_ID
+    assert doc["batch_id"] == BATCH_ID
+
+
+def test_hyphenated_token_ids_do_not_make_the_mirror_stale():
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(users={STUDENT_ID: _remote_user()})
+    mirror = AuthMirrorService(firebase=firebase, client=fake)
+    mirror.sync_user(STUDENT_ID)
+    synced_at = firebase.get_document("users", STUDENT_ID)["auth_synced_at"]
+
+    claims = {
+        "sub": STUDENT_ID,
+        "role": "student",
+        "product_id": PRODUCT_UUID,
+        "product_category": "NIAT",
+        "university_id": UNIVERSITY_UUID,
+        "batch_id": BATCH_UUID,
+        "profile_completed": True,
+        "iat": synced_at + 60,
+    }
+    mirror.ensure_user(claims)
+    assert len(fake.user_calls) == 1
+
+
+def test_old_mirror_with_hyphenated_ids_gives_plain_ids_in_current_user():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "users",
+        STUDENT_ID,
+        {
+            "email": "asha@example.com",
+            "name": "Asha Rao",
+            "role": "student",
+            "product_id": PRODUCT_UUID,
+            "product_category": "NIAT",
+            "university_id": UNIVERSITY_UUID,
+            "batch_id": BATCH_UUID,
+            "profile_completed": True,
+            "auth_source": "auth_service",
+            "auth_synced_at": int(time.time()) + 60,
+        },
+    )
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+
+    user = _authenticate(_token(key), firebase, fake)
+
+    assert user.product_id == PRODUCT_ID
+    assert user.university_id == UNIVERSITY_ID
+    assert user.batch_id == BATCH_ID
 
 
 # ----- catalog ---------------------------------------------------------------

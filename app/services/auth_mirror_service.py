@@ -27,6 +27,22 @@ AUTH_SOURCE = "auth_service"
 # mirror is out of date.
 _CLAIM_FIELDS = ("role", "product_id", "product_category", "university_id", "batch_id")
 
+# The auth service sends these as hyphenated UUIDs; Challazo ids are the same
+# 32 hex characters without hyphens.
+CATALOG_ID_FIELDS = ("product_id", "university_id", "batch_id")
+
+
+def plain_id(value: Any) -> Any:
+    """``faaea390-0f34-...`` -> ``faaea3900f34...``. Anything that is not a string is kept."""
+    if isinstance(value, str):
+        return value.replace("-", "")
+    return value
+
+
+def with_plain_ids(data: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``data`` with the catalog ids in Challazo's form."""
+    return {**data, **{name: plain_id(data[name]) for name in CATALOG_ID_FIELDS if name in data}}
+
 
 class AuthMirrorService:
     def __init__(
@@ -106,6 +122,7 @@ class AuthMirrorService:
         if issued_at and synced_at and issued_at < synced_at:
             # Token is older than the last sync; the mirror already knows better.
             return False
+        claims = with_plain_ids(claims)
         for name in _CLAIM_FIELDS:
             if (claims.get(name) or None) != (doc.get(name) or None):
                 return True
@@ -124,10 +141,10 @@ def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
         "first_name": first_name,
         "last_name": last_name,
         "role": "student",
-        "product_id": remote.get("product_id"),
+        "product_id": plain_id(remote.get("product_id")),
         "product_category": remote.get("product_category"),
-        "university_id": remote.get("university_id"),
-        "batch_id": remote.get("batch_id"),
+        "university_id": plain_id(remote.get("university_id")),
+        "batch_id": plain_id(remote.get("batch_id")),
         "niat_id": remote.get("niat_id"),
         "mobile_number": remote.get("mobile_no"),
         "profile_completed": remote.get("profile_completed") is not False,

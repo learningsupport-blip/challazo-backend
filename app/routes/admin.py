@@ -12,6 +12,7 @@ from app.exceptions import (
     AppError,
     BadRequestError,
     InfrastructureError,
+    http_exception_from_app_error,
     http_exception_from_value_error,
 )
 from app.dependencies import get_product_service, get_university_service, get_user_service
@@ -23,7 +24,7 @@ from app.models.user_model import (
     UserResponse,
     UserUpdate,
 )
-from app.services.auth_service_client import auth_service_enabled
+from app.services.auth_service_client import AuthServiceCallError, auth_service_enabled
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
@@ -408,9 +409,16 @@ async def delete_student(
 
     Deletes the Firestore profile and the Firebase Auth login. The student
     cannot sign in again with that account.
+
+    A student from the auth service is deleted there first. When that fails
+    nothing is deleted: 503 AUTH_SERVICE_DISABLED, 502 AUTH_SERVICE_UNAVAILABLE,
+    504 AUTH_SERVICE_TIMEOUT or 502 AUTH_SERVICE_DELETE_FAILED.
     """
     _ = super_admin
-    await run_sync(user_service.delete_student_account, user_id)
+    try:
+        await run_sync(user_service.delete_student_account, user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return {"message": "User deleted successfully"}
 
 

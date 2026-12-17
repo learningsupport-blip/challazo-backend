@@ -18,6 +18,7 @@ from app.dependencies import (
     get_app_settings_service,
     get_product_service,
     get_university_service,
+    get_user_service,
 )
 from app.exceptions import AppError, ForbiddenError, InfrastructureError
 from app.main import app
@@ -29,10 +30,15 @@ from app.models.user_model import CurrentUser
 from app.routes import auth_v2
 from app.services.app_settings_service import AppSettingsService
 from app.services.auth_mirror_service import AuthMirrorService, plain_id
-from app.services.auth_service_client import AuthServiceClient, ForwardedResponse
+from app.services.auth_service_client import (
+    AuthServiceCallError,
+    AuthServiceClient,
+    ForwardedResponse,
+)
 from app.services.auth_service_tokens import AuthServiceTokenError, AuthServiceTokenVerifier
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
+from app.services.user_service import UserService
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
@@ -124,6 +130,8 @@ class FakeAuthClient(AuthServiceClient):
         self.pushed: list[tuple[str, dict]] = []
         self.removed: list[tuple[str, str]] = []
         self.synced: list[dict] = []
+        self.deleted: list[str] = []
+        self.delete_error: Exception | None = None
 
     def fetch_jwks(self):
         self.jwks_calls += 1
@@ -150,6 +158,11 @@ class FakeAuthClient(AuthServiceClient):
     def sync_catalog(self, catalog):
         self.synced.append(catalog)
         return {}
+
+    def delete_user(self, user_id):
+        self.deleted.append(user_id)
+        if self.delete_error:
+            raise self.delete_error
 
 
 def _set_cookies(response) -> dict[str, SimpleCookie]:
@@ -772,3 +785,145 @@ def test_sync_catalog_client_posts_with_secret_and_raises_on_failure():
     session.request.side_effect = requests.Timeout()
     with pytest.raises(InfrastructureError):
         client.sync_catalog({"products": [], "universities": [], "batches": []})
+
+
+# ----- deleting a user -------------------------------------------------------
+
+
+def _error_response(status_code, code=None):
+    response = MagicMock(status_code=status_code)
+    if code:
+        response.json.return_value = {"detail": {"code": code, "message": "x"}}
+    else:
+        response.json.side_effect = ValueError("no json")
+    return response
+
+
+def test_delete_user_client_sends_delete_with_secret():
+    session = MagicMock()
+    session.request.return_value = MagicMock(status_code=204)
+    AuthServiceClient(session=session).delete_user(STUDENT_ID)
+    call = session.request.call_args
+    assert call.args == ("DELETE", f"{AUTH_URL}/internal/users/{STUDENT_ID}")
+    assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
+
+
+def test_delete_user_client_treats_unknown_user_as_already_deleted():
+    session = MagicMock()
+    session.request.return_value = _error_response(404, "USER_NOT_FOUND")
+    AuthServiceClient(session=session).delete_user(STUDENT_ID)
+
+
+@pytest.mark.parametrize(
+    "reply, status_code, code",
+    [
+        # The route does not exist yet: Spring answers 405 for DELETE on the GET path.
+        (_error_response(405, "METHOD_NOT_ALLOWED"), 502, "AUTH_SERVICE_DELETE_FAILED"),
+        # A 404 that is not about the user (for example a missing route) is a failure.
+        (_error_response(404, "NOT_FOUND"), 502, "AUTH_SERVICE_DELETE_FAILED"),
+        (_error_response(500), 502, "AUTH_SERVICE_DELETE_FAILED"),
+        (requests.Timeout(), 504, "AUTH_SERVICE_TIMEOUT"),
+        (requests.ConnectionError(), 502, "AUTH_SERVICE_UNAVAILABLE"),
+    ],
+)
+def test_delete_user_client_errors(reply, status_code, code):
+    session = MagicMock()
+    if isinstance(reply, Exception):
+        session.request.side_effect = reply
+    else:
+        session.request.return_value = reply
+    with pytest.raises(AuthServiceCallError) as exc:
+        AuthServiceClient(session=session).delete_user(STUDENT_ID)
+    assert exc.value.status_code == status_code
+    assert exc.value.code == code
+
+
+def test_delete_user_client_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    session = MagicMock()
+    with pytest.raises(AuthServiceCallError) as exc:
+        AuthServiceClient(session=session).delete_user(STUDENT_ID)
+    assert exc.value.status_code == 503
+    assert exc.value.code == "AUTH_SERVICE_DISABLED"
+    session.request.assert_not_called()
+
+
+def _student_with_team(firebase, auth_source=None):
+    student = {"role": "student", "email": "asha@example.com", "name": "Asha Rao"}
+    if auth_source:
+        student["auth_source"] = auth_source
+    firebase.set_document("users", STUDENT_ID, student)
+    firebase.set_document(
+        "hackathon_enrollments", "enr-1", {"user_id": STUDENT_ID, "hackathon_id": "hack"}
+    )
+
+
+def test_deleting_auth_service_student_deletes_there_first():
+    firebase = FakeFirebase()
+    _student_with_team(firebase, auth_source="auth_service")
+    fake = FakeAuthClient()
+
+    UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
+
+    assert fake.deleted == [STUDENT_ID]
+    assert firebase.get_document("users", STUDENT_ID) is None
+    assert firebase.get_document("hackathon_enrollments", "enr-1") is None
+
+
+def test_failed_auth_service_delete_keeps_the_firestore_copy():
+    firebase = FakeFirebase()
+    _student_with_team(firebase, auth_source="auth_service")
+    fake = FakeAuthClient()
+    fake.delete_error = AuthServiceCallError(
+        "down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502
+    )
+
+    with pytest.raises(AuthServiceCallError):
+        UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
+
+    assert firebase.get_document("users", STUDENT_ID) is not None
+    assert firebase.get_document("hackathon_enrollments", "enr-1") is not None
+
+
+def test_deleting_firebase_student_does_not_call_auth_service():
+    firebase = FakeFirebase()
+    _student_with_team(firebase)
+    fake = FakeAuthClient()
+
+    UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
+
+    assert fake.deleted == []
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+
+def test_delete_student_route_returns_auth_service_error():
+    firebase = FakeFirebase()
+    _student_with_team(firebase, auth_source="auth_service")
+    fake = FakeAuthClient()
+    fake.delete_error = AuthServiceCallError(
+        "The auth service did not delete this user (405 METHOD_NOT_ALLOWED)",
+        code="AUTH_SERVICE_DELETE_FAILED",
+        status_code=502,
+    )
+    app.dependency_overrides[get_user_service] = lambda: UserService(
+        firebase=firebase, auth_service=fake
+    )
+    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
+        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
+    )
+    client = TestClient(app)
+
+    response = client.delete(f"/admin/user/{STUDENT_ID}")
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": {
+            "code": "AUTH_SERVICE_DELETE_FAILED",
+            "message": "The auth service did not delete this user (405 METHOD_NOT_ALLOWED)",
+        }
+    }
+    assert firebase.get_document("users", STUDENT_ID) is not None
+
+    fake.delete_error = None
+    response = client.delete(f"/admin/user/{STUDENT_ID}")
+    assert response.status_code == 200
+    assert firebase.get_document("users", STUDENT_ID) is None

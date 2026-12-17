@@ -15,7 +15,7 @@ from typing import Any
 
 import requests  # type: ignore[import-untyped]
 
-from app.exceptions import InfrastructureError
+from app.exceptions import AppError, InfrastructureError
 
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,14 @@ def auth_service_enabled() -> bool:
 
 def auth_service_issuer() -> str:
     return os.getenv("AUTH_SERVICE_ISSUER", "").strip() or DEFAULT_ISSUER
+
+
+class AuthServiceCallError(AppError):
+    """An auth service call the main action depends on did not go through."""
+
+    def __init__(self, detail: str, *, code: str, status_code: int):
+        super().__init__(detail, code=code)
+        self.status_code = status_code
 
 
 @dataclass
@@ -117,6 +125,56 @@ class AuthServiceClient:
         user: dict[str, Any] = response.json()
         return user
 
+    def delete_user(self, user_id: str) -> None:
+        """``DELETE /internal/users/{id}``.
+
+        A 404 USER_NOT_FOUND means the user is already gone there, which is
+        fine. Anything else raises AuthServiceCallError.
+        """
+        if not self.enabled:
+            raise AuthServiceCallError(
+                "This user signed up through the auth service, which is not configured",
+                code="AUTH_SERVICE_DISABLED",
+                status_code=503,
+            )
+        try:
+            response = self.session.request(
+                "DELETE",
+                f"{auth_service_url()}/internal/users/{user_id}",
+                headers=self._internal_headers(),
+                timeout=INTERNAL_TIMEOUT,
+            )
+        except requests.Timeout as exc:
+            raise AuthServiceCallError(
+                "The auth service did not answer in time",
+                code="AUTH_SERVICE_TIMEOUT",
+                status_code=504,
+            ) from exc
+        except requests.RequestException as exc:
+            raise AuthServiceCallError(
+                "The auth service could not be reached",
+                code="AUTH_SERVICE_UNAVAILABLE",
+                status_code=502,
+            ) from exc
+
+        if response.status_code < 300:
+            return
+        remote_code = _error_code(response)
+        if response.status_code == 404 and remote_code == "USER_NOT_FOUND":
+            logger.info("User %s was already gone from the auth service", user_id)
+            return
+        logger.warning(
+            "Auth service refused to delete user %s: %s %s",
+            user_id,
+            response.status_code,
+            remote_code,
+        )
+        raise AuthServiceCallError(
+            f"The auth service did not delete this user ({response.status_code} {remote_code})",
+            code="AUTH_SERVICE_DELETE_FAILED",
+            status_code=502,
+        )
+
     # ----- catalog ---------------------------------------------------------
 
     def push_catalog_item(self, kind: str, item: dict[str, Any]) -> None:
@@ -181,6 +239,18 @@ class AuthServiceClient:
 
 def _to_json(value: Any) -> bytes:
     return json.dumps(value, default=str).encode("utf-8")
+
+
+def _error_code(response: requests.Response) -> str:
+    """``detail.code`` from an auth service error body, or "" when there is none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict):
+        return str(detail.get("code") or "")
+    return ""
 
 
 def _set_cookie_headers(response: requests.Response) -> list[str]:

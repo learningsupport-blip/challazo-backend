@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from app.exceptions import ConflictError, InfrastructureError, NotFoundError
 from app.models.user_model import ApprovalStatus, TeamMember, UserResponse, UserRole
+from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.services.product_service import ProductService, normalize_product_category
 from app.services.university_service import UniversityService
@@ -56,9 +57,14 @@ class UserService:
     Service for user-related operations
     """
 
-    def __init__(self, firebase: FirebaseService | None = None):
+    def __init__(
+        self,
+        firebase: FirebaseService | None = None,
+        auth_service: AuthServiceClient | None = None,
+    ):
         """Initialize user service (optional Firebase injection for Phase 9 DI)."""
         self.firebase = firebase or FirebaseService()
+        self.auth_service = auth_service or AuthServiceClient()
 
     def create_user_with_firestore(
         self,
@@ -434,6 +440,10 @@ class UserService:
 
         Also drops their round enrollments and takes them off team rosters so
         the seat is free. Submissions already made stay on the hackathon.
+
+        A student who signed up through the auth service is deleted there
+        first. If that fails, AuthServiceCallError is raised and nothing here
+        is touched.
         """
         user = self.get_user(user_id)
         if not user:
@@ -443,6 +453,8 @@ class UserService:
                 "Only a student can be deleted from Student Management",
                 code="NOT_A_STUDENT",
             )
+        if user.get("auth_source") == "auth_service":
+            self.auth_service.delete_user(user_id)
         self._detach_student(user_id)
         self.delete_user(user_id)
 

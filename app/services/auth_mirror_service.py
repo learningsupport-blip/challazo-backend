@@ -57,7 +57,13 @@ class AuthMirrorService:
             if existing:
                 return existing
             raise NotFoundError("User not found in database")
-        return self.save(remote, existing=existing)
+        saved = self.save(remote, existing=existing)
+        if saved is None:
+            raise ForbiddenError(
+                "Only student accounts can use the auth service for now",
+                code="AUTH_SERVICE_STUDENTS_ONLY",
+            )
+        return saved
 
     def sync_user(self, user_id: str) -> dict[str, Any] | None:
         """Fetch one user from the auth service and mirror it."""

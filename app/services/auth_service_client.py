@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-import requests
+import requests  # type: ignore[import-untyped]
 
 from app.exceptions import InfrastructureError
 
@@ -95,7 +95,8 @@ class AuthServiceClient:
             timeout=INTERNAL_TIMEOUT,
         )
         response.raise_for_status()
-        return response.json()
+        jwks: dict[str, Any] = response.json()
+        return jwks
 
     def fetch_user(self, user_id: str) -> dict[str, Any] | None:
         """``GET /internal/users/{id}``. None when the auth service does not know the id."""
@@ -113,7 +114,8 @@ class AuthServiceClient:
             raise InfrastructureError(
                 f"Auth service user lookup failed with {response.status_code}"
             )
-        return response.json()
+        user: dict[str, Any] = response.json()
+        return user
 
     # ----- catalog ---------------------------------------------------------
 
@@ -143,10 +145,13 @@ class AuthServiceClient:
             raise InfrastructureError(f"Auth service is unreachable: {exc}") from exc
         if response.status_code >= 300:
             raise InfrastructureError(f"Catalog sync failed with {response.status_code}")
+        if not response.content:
+            return {}
         try:
-            return response.json() if response.content else {}
+            result: dict[str, Any] = response.json()
         except ValueError:
             return {}
+        return result
 
     def _send_catalog(self, method: str, path: str, item: dict[str, Any] | None) -> None:
         headers = self._internal_headers()

@@ -13,6 +13,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.models.user_model import CurrentUser
 from app.services.firebase import FirebaseService
 from app.services.access_service import AccessService, permissions_for_request
+from app.services.auth_mirror_service import AuthMirrorService
+from app.services.auth_service_tokens import (
+    AuthServiceTokenError,
+    default_verifier,
+    is_auth_service_token,
+)
 from app.services.registration_service import RegistrationService
 from app.services.user_service import UserService
 from app.utils.async_io import run_sync
@@ -113,6 +119,10 @@ def _authenticate_token(
             detail="Invalid ID token: expected a Firebase ID token JWT",
         )
 
+    # Both kinds are accepted whatever the Super Admin switch says.
+    if is_auth_service_token(token):
+        return _authenticate_auth_service_token(token, user_service)
+
     expected_project_id = os.getenv("FIREBASE_PROJECT_ID")
     token_payload = _decode_unverified_payload(token)
     token_audience = token_payload.get("aud")
@@ -152,6 +162,26 @@ def _authenticate_token(
             detail="User not found in database",
         )
 
+    return _current_user(user_id, user_data, user_service)
+
+
+def _authenticate_auth_service_token(token: str, user_service: UserService) -> CurrentUser:
+    """RS256 token from challazo-auth-service. The user comes from the Firestore mirror."""
+    try:
+        claims = default_verifier().verify(token)
+    except AuthServiceTokenError as exc:
+        logger.warning("Invalid auth service token: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid token: {exc}",
+        ) from exc
+
+    mirror = AuthMirrorService(firebase=user_service.firebase)
+    user_data = mirror.ensure_user(claims)
+    return _current_user(str(claims["sub"]), user_data, user_service)
+
+
+def _current_user(user_id: str, user_data: dict, user_service: UserService) -> CurrentUser:
     approval_status = RegistrationService.resolve_approval_status(user_data)
     access = AccessService(firebase=user_service.firebase)
     role = user_data.get("role", "student")

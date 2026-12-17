@@ -17,6 +17,9 @@ substitutions:
   # Email OTP: high per-IP cap so campus NAT can register; per-email stays 5/hour.
   _OTP_MAX_SENDS_PER_IP_PER_HOUR: '2000'
   _OTP_MAX_SENDS_PER_EMAIL_PER_HOUR: '5'
+  # challazo-auth-service base URL. Empty keeps /auth-v2 and auth service
+  # tokens off (production). Set it on the dev trigger only.
+  _AUTH_SERVICE_URL: ''
 
 steps:
   # Step 1: Ensure Artifact Registry repository exists (required before first push)
@@ -119,6 +122,7 @@ steps:
   # Step 6: Deploy to Cloud Run, then set Cloud Tasks target URL to this revision's URL
   # Prerequisite: Secret Manager secrets must exist (see README):
   #   FIREBASE_*, INTERNAL_JOB_SECRET, SMTP_USERNAME, SMTP_PASSWORD (Brevo).
+  #   INTERNAL_API_SECRET (same value as the auth service) when _AUTH_SERVICE_URL is set.
   #   Set SMTP_USERNAME secret to noreply@mail.nxtlab.tech; SMTP_FROM via _SMTP_FROM below.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: bash
@@ -132,7 +136,12 @@ steps:
         # Shared plain env. --set-env-vars replaces every plain env var, so both
         # services get this full list. CLOUD_TASKS_TARGET_URL is appended only
         # on the API, and only when a worker URL is already known.
-        ENV_VARS="^|^ENVIRONMENT=${_ENVIRONMENT}|DEBUG=false|EMAIL_PROVIDER=smtp|SMTP_HOST=${_SMTP_HOST}|SMTP_PORT=${_SMTP_PORT}|SMTP_FROM=${_SMTP_FROM}|SMTP_FROM_NAME=Challazo|GOOGLE_CLOUD_PROJECT=$PROJECT_ID|GOOGLE_CLOUD_LOCATION=global|EVALUATION_BUCKET_NAME=$PROJECT_ID-hackathon-evaluations|GEMINI_MODEL=gemini-3.5-flash|GEMINI_ENTERPRISE=true|COOKIE_SAMESITE=none|ALLOWED_ORIGINS=${_ALLOWED_ORIGINS}|EVALUATION_JOB_MODE=cloud_tasks|CLOUD_TASKS_LOCATION=asia-south1|CLOUD_TASKS_QUEUE=evaluation-jobs|CSRF_PROTECTION=true|REQUIRE_CURRENT_PASSWORD_ON_CHANGE=true|SEED_ON_STARTUP=${_SEED_ON_STARTUP}|GITHUB_AI_EVALUATION_URL=${_GITHUB_AI_EVALUATION_URL}|GITHUB_AI_EVALUATION_WAIT_SECONDS=${_GITHUB_AI_EVALUATION_WAIT_SECONDS}|GITHUB_AI_EVALUATION_TIMEOUT_SECONDS=${_GITHUB_AI_EVALUATION_TIMEOUT_SECONDS}|OTP_MAX_SENDS_PER_IP_PER_HOUR=${_OTP_MAX_SENDS_PER_IP_PER_HOUR}|OTP_MAX_SENDS_PER_EMAIL_PER_HOUR=${_OTP_MAX_SENDS_PER_EMAIL_PER_HOUR}"
+        ENV_VARS="^|^ENVIRONMENT=${_ENVIRONMENT}|DEBUG=false|EMAIL_PROVIDER=smtp|SMTP_HOST=${_SMTP_HOST}|SMTP_PORT=${_SMTP_PORT}|SMTP_FROM=${_SMTP_FROM}|SMTP_FROM_NAME=Challazo|GOOGLE_CLOUD_PROJECT=$PROJECT_ID|GOOGLE_CLOUD_LOCATION=global|EVALUATION_BUCKET_NAME=$PROJECT_ID-hackathon-evaluations|GEMINI_MODEL=gemini-3.5-flash|GEMINI_ENTERPRISE=true|COOKIE_SAMESITE=none|ALLOWED_ORIGINS=${_ALLOWED_ORIGINS}|EVALUATION_JOB_MODE=cloud_tasks|CLOUD_TASKS_LOCATION=asia-south1|CLOUD_TASKS_QUEUE=evaluation-jobs|CSRF_PROTECTION=true|REQUIRE_CURRENT_PASSWORD_ON_CHANGE=true|SEED_ON_STARTUP=${_SEED_ON_STARTUP}|GITHUB_AI_EVALUATION_URL=${_GITHUB_AI_EVALUATION_URL}|GITHUB_AI_EVALUATION_WAIT_SECONDS=${_GITHUB_AI_EVALUATION_WAIT_SECONDS}|GITHUB_AI_EVALUATION_TIMEOUT_SECONDS=${_GITHUB_AI_EVALUATION_TIMEOUT_SECONDS}|OTP_MAX_SENDS_PER_IP_PER_HOUR=${_OTP_MAX_SENDS_PER_IP_PER_HOUR}|OTP_MAX_SENDS_PER_EMAIL_PER_HOUR=${_OTP_MAX_SENDS_PER_EMAIL_PER_HOUR}|AUTH_SERVICE_URL=${_AUTH_SERVICE_URL}"
+        # The auth service internal secret is only needed when it is switched on,
+        # so a project without INTERNAL_API_SECRET still deploys.
+        if [ -n "${_AUTH_SERVICE_URL}" ]; then
+          SECRETS="$${SECRETS},AUTH_SERVICE_INTERNAL_SECRET=INTERNAL_API_SECRET:latest"
+        fi
 
         # Keep the worker URL already on the API. Evaluation runs in the
         # Tier 1 project; a later deploy must not point jobs back at this API.

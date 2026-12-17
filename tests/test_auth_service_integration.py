@@ -288,7 +288,8 @@ def test_forward_login_sets_session_and_rewrites_refresh_cookie():
 
     cookies = _set_cookies(response)
     assert cookies["refresh_token"].value == "opaque-refresh"
-    assert cookies["refresh_token"]["path"] == "/auth-v2"
+    # Root path: the deployed SPA calls /api/auth-v2/refresh through a rewrite.
+    assert cookies["refresh_token"]["path"] == "/"
     assert cookies["refresh_token"]["max-age"] == "604800"
     assert cookies["refresh_token"]["httponly"]
     assert cookies["refresh_token"]["secure"]
@@ -367,10 +368,48 @@ def test_forward_logout_clears_session_cookies():
     )
     response = _proxy_client(fake).post("/auth-v2/logout")
     cookies = _set_cookies(response)
-    assert cookies["refresh_token"]["max-age"] == "0"
-    assert cookies["refresh_token"]["path"] == "/auth-v2"
     assert cookies["access_token"]["max-age"] == "0"
     assert cookies["csrf_token"]["max-age"] == "0"
+
+    refresh = [
+        morsel
+        for header in response.headers.get_list("set-cookie")
+        for name, morsel in SimpleCookie(header).items()
+        if name == "refresh_token"
+    ]
+    assert {morsel["path"] for morsel in refresh} == {"/", "/auth-v2"}
+    for morsel in refresh:
+        assert morsel["max-age"] == "0"
+        assert morsel["httponly"]
+        assert morsel["secure"]
+        assert morsel["samesite"].lower() == "none"
+
+
+def test_forward_logout_clears_refresh_cookie_even_without_set_cookie():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(status_code=204)
+    response = _proxy_client(fake).post("/auth-v2/logout")
+    cleared = {
+        morsel["path"]
+        for header in response.headers.get_list("set-cookie")
+        for name, morsel in SimpleCookie(header).items()
+        if name == "refresh_token" and morsel["max-age"] == "0"
+    }
+    assert cleared == {"/", "/auth-v2"}
+
+
+def test_refreshed_cookie_is_sent_back_on_prefixed_path():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=b'{"message":"ok"}',
+        content_type="application/json",
+        set_cookies=["refresh_token=rotated; Path=/auth; Max-Age=604800; HttpOnly"],
+    )
+    client = _proxy_client(fake)
+    client.post("/auth-v2/refresh")
+    # A path-scoped cookie jar sends it to any path, like /api/auth-v2/refresh.
+    assert client.cookies.get("refresh_token", path="/") == "rotated"
 
 
 def test_forward_timeout_and_unreachable():

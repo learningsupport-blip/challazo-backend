@@ -5,7 +5,7 @@ challazo-auth-service on this API.
     *    /auth-v2/{path}   -> forwarded to AUTH_SERVICE_URL/auth/{path}
 
 The existing ``/auth/*`` routes are not touched. Cookies the auth service sets
-(the refresh token) are re-issued for this domain under ``/auth-v2``. When a
+(the refresh token) are re-issued for this domain under ``/``. When a
 forwarded answer carries ``access_token``, the usual ``access_token`` and
 ``csrf_token`` cookies are set too, so the rest of the frontend keeps working.
 """
@@ -35,6 +35,7 @@ from app.services.auth_service_tokens import is_auth_service_token
 from app.utils.async_io import run_sync
 from app.utils.auth_cookies import (
     AUTH_COOKIE_NAME,
+    clear_forwarded_cookie,
     clear_session_cookies,
     new_csrf_token,
     set_auth_cookie,
@@ -50,6 +51,11 @@ router = APIRouter(prefix="/auth-v2", tags=["auth-v2"])
 
 PROXY_PREFIX = "/auth-v2"
 REFRESH_COOKIE_NAME = "refresh_token"
+# The deployed SPA reaches the backend through a prefix (``/api/auth-v2/...``),
+# so a cookie scoped to ``/auth-v2`` would never be sent back. Use the root.
+FORWARDED_COOKIE_PATH = "/"
+# Where the refresh cookie used to live; cleared on logout.
+OLD_REFRESH_COOKIE_PATH = PROXY_PREFIX
 _FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
 # Answers after which users/{id} is created or refreshed.
 MIRROR_PATHS = frozenset(
@@ -133,6 +139,8 @@ async def forward_to_auth_service(
         set_csrf_cookie(response, token=csrf_token)
     if path.strip("/") == "logout":
         clear_session_cookies(response)
+        clear_forwarded_cookie(response, REFRESH_COOKIE_NAME, path=FORWARDED_COOKIE_PATH)
+        clear_forwarded_cookie(response, REFRESH_COOKIE_NAME, path=OLD_REFRESH_COOKIE_PATH)
     return response
 
 
@@ -189,7 +197,7 @@ def _copy_cookies(set_cookie_headers: list[str], response: Response) -> None:
                 response,
                 name,
                 morsel.value,
-                path=PROXY_PREFIX,
+                path=FORWARDED_COOKIE_PATH,
                 max_age=_max_age(morsel["max-age"]),
                 httponly=bool(morsel["httponly"]),
             )

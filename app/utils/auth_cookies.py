@@ -124,6 +124,17 @@ def set_forwarded_cookie(
     )
 
 
+def clear_forwarded_cookie(response: Response, name: str, *, path: str) -> None:
+    """Remove a cookie set by ``set_forwarded_cookie`` (HttpOnly)."""
+    response.delete_cookie(
+        key=name,
+        path=path,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite=_cookie_samesite(),
+    )
+
+
 def clear_auth_cookie(response: Response) -> None:
     """Remove the session cookie on logout."""
     response.delete_cookie(

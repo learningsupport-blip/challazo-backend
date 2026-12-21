@@ -118,6 +118,20 @@ async def forward_to_auth_service(
         if isinstance(token, str) and token:
             access_token = token
 
+    if access_token and _token_role(access_token) != "student":
+        # Staff accounts of the auth service (its Super Admin, for example)
+        # would be refused on every other call, so don't start a session.
+        logger.info("Refused a non-student auth service session on /auth/%s", path)
+        refused = _error(
+            403,
+            "AUTH_SERVICE_STUDENTS_ONLY",
+            "This account can't sign in to Challazo yet.",
+        )
+        clear_session_cookies(refused)
+        clear_forwarded_cookie(refused, REFRESH_COOKIE_NAME, path=FORWARDED_COOKIE_PATH)
+        clear_forwarded_cookie(refused, REFRESH_COOKIE_NAME, path=OLD_REFRESH_COOKIE_PATH)
+        return refused
+
     if access_token and path.strip("/") in MIRROR_PATHS:
         await run_sync(_mirror_after_auth, mirror, payload, access_token)
 
@@ -156,6 +170,16 @@ def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: st
             mirror.sync_user(str(user_id))
     except Exception:
         logger.exception("Could not mirror the auth service user")
+
+
+def _token_role(access_token: str) -> str | None:
+    """``role`` claim of a token the auth service just issued. None when unreadable."""
+    try:
+        claims = jwt.decode(access_token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return None
+    role = claims.get("role")
+    return role if isinstance(role, str) else None
 
 
 def _outgoing_headers(request: Request) -> dict[str, str]:

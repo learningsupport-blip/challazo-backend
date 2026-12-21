@@ -319,15 +319,16 @@ def test_forward_error_passes_through_untouched():
 
 
 def test_forward_refresh_updates_session_cookie_without_mirroring():
+    access_token = _token(_rsa_key())
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
         status_code=200,
-        body=b'{"access_token": "new.token.here", "expires_in": 900}',
+        body=json.dumps({"access_token": access_token, "expires_in": 900}).encode(),
         content_type="application/json",
     )
     mirror = MagicMock()
     response = _proxy_client(fake, mirror).post("/auth-v2/refresh")
-    assert _set_cookies(response)["access_token"].value == "new.token.here"
+    assert _set_cookies(response)["access_token"].value == access_token
     mirror.sync_user.assert_not_called()
     mirror.save.assert_not_called()
 
@@ -336,10 +337,9 @@ def test_forward_profile_complete_mirrors_returned_user():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
         status_code=200,
-        body=(
-            b'{"user": {"id": "' + STUDENT_ID.encode() + b'", "role": "student"},'
-            b' "access_token": "a.b.c"}'
-        ),
+        body=json.dumps(
+            {"user": {"id": STUDENT_ID, "role": "student"}, "access_token": _token(_rsa_key())}
+        ).encode(),
         content_type="application/json",
     )
     mirror = MagicMock()
@@ -350,12 +350,65 @@ def test_forward_profile_complete_mirrors_returned_user():
 def test_mirror_failure_does_not_fail_login():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
-        status_code=200, body=b'{"access_token": "a.b.c"}', content_type="application/json"
+        status_code=200,
+        body=json.dumps({"access_token": _token(_rsa_key())}).encode(),
+        content_type="application/json",
     )
     mirror = MagicMock()
     mirror.sync_user.side_effect = RuntimeError("firestore down")
     response = _proxy_client(fake, mirror).post("/auth-v2/login", json={})
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("path", ["login", "register/complete", "refresh"])
+def test_non_student_token_gets_no_session(path):
+    access_token = _token(_rsa_key(), role="super_admin")
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=json.dumps(
+            {"user_id": STUDENT_ID, "role": "super_admin", "access_token": access_token}
+        ).encode(),
+        content_type="application/json",
+        set_cookies=["refresh_token=staff-refresh; Path=/auth; Max-Age=604800; HttpOnly"],
+    )
+    mirror = MagicMock()
+
+    response = _proxy_client(fake, mirror).post(f"/auth-v2/{path}", json={})
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": {
+            "code": "AUTH_SERVICE_STUDENTS_ONLY",
+            "message": "This account can't sign in to Challazo yet.",
+        }
+    }
+    assert access_token not in response.text
+    _assert_only_cleared_cookies(response)
+    mirror.save.assert_not_called()
+    mirror.sync_user.assert_not_called()
+
+
+def test_unreadable_token_gets_no_session():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200, body=b'{"access_token": "not-a-jwt"}', content_type="application/json"
+    )
+    response = _proxy_client(fake).post("/auth-v2/login", json={})
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_STUDENTS_ONLY"
+    _assert_only_cleared_cookies(response)
+
+
+def _assert_only_cleared_cookies(response):
+    """No session and no refresh token: every Set-Cookie is a clear."""
+    names = set()
+    for header in response.headers.get_list("set-cookie"):
+        for name, morsel in SimpleCookie(header).items():
+            names.add(name)
+            assert morsel["max-age"] == "0", name
+            assert morsel.value in ("", '""'), name
+    assert names == {"access_token", "csrf_token", "refresh_token"}
 
 
 def test_forward_logout_clears_session_cookies():

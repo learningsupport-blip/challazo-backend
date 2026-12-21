@@ -387,6 +387,36 @@ def test_non_student_token_gets_no_session(path):
     _assert_only_cleared_cookies(response)
     mirror.save.assert_not_called()
     mirror.sync_user.assert_not_called()
+    # The session the auth service just opened is logged out there.
+    logout = fake.forwarded[1]
+    assert (logout["method"], logout["path"]) == ("POST", "/auth/logout")
+    assert logout["headers"] == {"Cookie": "refresh_token=staff-refresh"}
+
+
+def test_refused_session_logout_uses_browser_cookie_and_failure_keeps_403():
+    fake = FakeAuthClient()
+    reply = ForwardedResponse(
+        status_code=200,
+        body=json.dumps({"access_token": _token(_rsa_key(), role="admin")}).encode(),
+        content_type="application/json",
+    )
+    calls = []
+
+    def forward(method, path, *, params=None, body=None, headers=None):
+        calls.append((method, path, headers))
+        if path == "/auth/logout":
+            raise requests.ConnectionError("down")
+        return reply
+
+    fake.forward = forward
+    client = _proxy_client(fake)
+    client.cookies.set("refresh_token", "browser-refresh")
+
+    response = client.post("/auth-v2/refresh")
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_STUDENTS_ONLY"
+    assert calls[1] == ("POST", "/auth/logout", {"Cookie": "refresh_token=browser-refresh"})
 
 
 def test_unreadable_token_gets_no_session():

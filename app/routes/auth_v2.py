@@ -122,6 +122,11 @@ async def forward_to_auth_service(
         # Staff accounts of the auth service (its Super Admin, for example)
         # would be refused on every other call, so don't start a session.
         logger.info("Refused a non-student auth service session on /auth/%s", path)
+        refresh = _issued_refresh_token(forwarded.set_cookies) or request.cookies.get(
+            REFRESH_COOKIE_NAME
+        )
+        if refresh:
+            await run_sync(_end_auth_service_session, client, refresh)
         refused = _error(
             403,
             "AUTH_SERVICE_STUDENTS_ONLY",
@@ -170,6 +175,34 @@ def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: st
             mirror.sync_user(str(user_id))
     except Exception:
         logger.exception("Could not mirror the auth service user")
+
+
+def _issued_refresh_token(set_cookie_headers: list[str]) -> str | None:
+    """The refresh token the auth service just set, if it set one."""
+    for header in set_cookie_headers:
+        parsed: SimpleCookie = SimpleCookie()
+        try:
+            parsed.load(header)
+        except CookieError:
+            continue
+        morsel = parsed.get(REFRESH_COOKIE_NAME)
+        if morsel is not None and morsel.value:
+            return morsel.value
+    return None
+
+
+def _end_auth_service_session(client: AuthServiceClient, refresh_token: str) -> None:
+    """Log the refused session out on the auth service. A failure is only logged."""
+    try:
+        result = client.forward(
+            "POST",
+            "/auth/logout",
+            headers={"Cookie": f"{REFRESH_COOKIE_NAME}={refresh_token}"},
+        )
+        if result.status_code >= 300:
+            logger.warning("Auth service logout answered %s", result.status_code)
+    except Exception:
+        logger.warning("Auth service logout failed", exc_info=True)
 
 
 def _token_role(access_token: str) -> str | None:

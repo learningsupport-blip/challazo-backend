@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from app.dependencies import get_access_service, get_user_service
+import tests.test_forgot_password as forgot
+from app.dependencies import get_access_service, get_firebase, get_user_service
 from app.exceptions import InfrastructureError
 from app.main import app
-from app.middleware.auth_middleware import get_super_admin_user
+from app.middleware.auth_middleware import get_current_user, get_super_admin_user
 from app.models.access_model import (
     RoleCreateRequest,
     RoleUpdateRequest,
@@ -20,9 +22,11 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.models.user_model import CurrentUser
+from app.models.verification_model import ForgotPasswordResetRequest, ForgotPasswordStartRequest
 from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.user_service import UserService
+from app.utils.time import IST
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
@@ -519,6 +523,86 @@ def test_failed_evaluator_delete_keeps_the_evaluator():
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     assert firebase.get_document("users", "eval-1") is not None
     assert firebase.deleted_users == []
+
+
+def _reset_request(session_id):
+    return ForgotPasswordResetRequest(
+        session_id=session_id,
+        email="ada@example.com",
+        mobile_number="9876543210",
+        new_password="Newpass1",
+        confirm_password="Newpass1",
+    )
+
+
+def _verified_reset(client):
+    service, firebase, _ = forgot._service(datetime(2026, 9, 4, 12, 0, tzinfo=IST))
+    service.user_service.auth_service = client
+    forgot._seed_user(firebase)
+    started = service.start_password_reset(ForgotPasswordStartRequest(email="ada@example.com"))
+    forgot._verify_both(service, started["session_id"])
+    return service, firebase, started["session_id"]
+
+
+def test_forgot_password_reset_goes_to_auth_service_first():
+    client = RecordingClient()
+    service, firebase, session_id = _verified_reset(client)
+
+    service.reset_password(_reset_request(session_id))
+
+    assert client.calls == [("set_password", "uid-ada", "Newpass1")]
+    assert firebase.password_updates == [("uid-ada", "Newpass1")]
+
+
+def test_failed_auth_service_reset_keeps_the_old_password():
+    service, firebase, session_id = _verified_reset(RecordingClient(error=_down()))
+
+    with pytest.raises(AuthServiceCallError):
+        service.reset_password(_reset_request(session_id))
+
+    assert firebase.password_updates == []
+    # The session stays, so the user can try again.
+    assert firebase.get_document("verification_sessions", session_id) is not None
+
+
+def _change_password_client(auth_client, monkeypatch):
+    monkeypatch.setenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", "false")
+    firebase = MagicMock()
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        user_id="staff-1", email="a@x.com", name="A", role="admin"
+    )
+    app.dependency_overrides[get_firebase] = lambda: firebase
+    app.dependency_overrides[get_user_service] = lambda: UserService(
+        firebase=FakeFirebase(), auth_service=auth_client
+    )
+    return TestClient(app), firebase
+
+
+def test_change_password_goes_to_auth_service_first(monkeypatch):
+    client = RecordingClient()
+    http, firebase = _change_password_client(client, monkeypatch)
+
+    response = http.post(
+        "/auth/change-password",
+        json={"new_password": "Newpass1", "confirm_new_password": "Newpass1"},
+    )
+
+    assert response.status_code == 200
+    assert client.calls == [("set_password", "staff-1", "Newpass1")]
+    firebase.update_user_password.assert_called_once_with("staff-1", "Newpass1")
+
+
+def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
+    http, firebase = _change_password_client(RecordingClient(error=_down()), monkeypatch)
+
+    response = http.post(
+        "/auth/change-password",
+        json={"new_password": "Newpass1", "confirm_new_password": "Newpass1"},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
+    firebase.update_user_password.assert_not_called()
 
 
 def test_evaluator_delete_without_url_skips_a_firebase_evaluator(monkeypatch):

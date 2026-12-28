@@ -180,7 +180,13 @@ class VerificationService:
         }
 
     def reset_password(self, request: ForgotPasswordResetRequest) -> dict[str, Any]:
-        """Update Firebase Auth password after email and phone are verified."""
+        """
+        Update the password after email and phone are verified.
+
+        The auth service gets it first (``PUT /internal/users/{id}/password``;
+        a user it doesn't have is skipped). If that fails, AuthServiceCallError
+        is raised and the Firebase password is not changed.
+        """
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_PASSWORD_RESET)
         session_email, session_phone = self._require_verified_identifiers(session)
@@ -208,6 +214,8 @@ class VerificationService:
                 code="IDENTIFIER_MISMATCH",
             )
 
+        # The auth service first: if it refuses, the old password still works in both.
+        self.user_service.auth_service.set_password(user_id, request.new_password)
         try:
             self.firebase.update_user_password(user_id, request.new_password)
         except ValueError as exc:

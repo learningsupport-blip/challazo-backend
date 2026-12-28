@@ -35,7 +35,11 @@ from app.services.auth_service_client import (
     AuthServiceClient,
     ForwardedResponse,
 )
-from app.services.auth_service_tokens import AuthServiceTokenError, AuthServiceTokenVerifier
+from app.services.auth_service_tokens import (
+    MIN_REFRESH_SECONDS,
+    AuthServiceTokenError,
+    AuthServiceTokenVerifier,
+)
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
@@ -555,11 +559,41 @@ def test_verifier_rejects_expired_wrong_issuer_and_bad_signature():
     key = _rsa_key()
     verifier = AuthServiceTokenVerifier(FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}))
     with pytest.raises(AuthServiceTokenError, match="expired"):
-        verifier.verify(_token(key, exp=int(time.time()) - 10))
+        verifier.verify(_token(key, exp=int(time.time()) - 120))
     with pytest.raises(AuthServiceTokenError):
         verifier.verify(_token(key, iss="someone-else"))
     with pytest.raises(AuthServiceTokenError):
         verifier.verify(_token(_rsa_key()))
+
+
+def test_verifier_allows_small_clock_difference():
+    key = _rsa_key()
+    verifier = AuthServiceTokenVerifier(FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}))
+    issued = int(time.time()) + 30
+    assert verifier.verify(_token(key, iat=issued, exp=issued + 900))["sub"] == STUDENT_ID
+
+
+def test_verifier_rejects_iat_far_in_the_future():
+    key = _rsa_key()
+    verifier = AuthServiceTokenVerifier(FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}))
+    issued = int(time.time()) + 300
+    with pytest.raises(AuthServiceTokenError, match="not yet valid"):
+        verifier.verify(_token(key, iat=issued, exp=issued + 900))
+
+
+def test_verifier_accepts_new_kid_after_one_reload():
+    # The local auth service makes a new key on every restart.
+    old_key, new_key = _rsa_key(), _rsa_key()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(old_key, "dev-old")]})
+    verifier = AuthServiceTokenVerifier(fake)
+    verifier.verify(_token(old_key, kid="dev-old"))
+
+    fake.jwks = {"keys": [_jwk(new_key, "dev-new")]}
+    later = time.monotonic() + MIN_REFRESH_SECONDS
+    with patch("app.services.auth_service_tokens.time.monotonic", return_value=later):
+        assert verifier.verify(_token(new_key, kid="dev-new"))["sub"] == STUDENT_ID
+        verifier.verify(_token(new_key, kid="dev-new"))
+    assert fake.jwks_calls == 2
 
 
 def test_verifier_reloads_jwks_for_unknown_kid():
@@ -634,7 +668,7 @@ def test_invalid_auth_service_token_is_401():
     key = _rsa_key()
     fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
     with pytest.raises(HTTPException) as exc:
-        _authenticate(_token(key, exp=int(time.time()) - 5), FakeFirebase(), fake)
+        _authenticate(_token(key, exp=int(time.time()) - 120), FakeFirebase(), fake)
     assert exc.value.status_code == 401
 
 

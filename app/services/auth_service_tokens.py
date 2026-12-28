@@ -25,6 +25,9 @@ from app.services.auth_service_client import (
 logger = logging.getLogger(__name__)
 
 MIN_REFRESH_SECONDS = 30
+# The auth service and this server can disagree on the time by a few seconds
+# (WSL drifts behind Windows locally), so iat/exp get this much slack.
+CLOCK_LEEWAY_SECONDS = 60
 
 
 class AuthServiceTokenError(Exception):
@@ -64,6 +67,7 @@ class AuthServiceTokenVerifier:
                 key=key,
                 algorithms=["RS256"],
                 issuer=auth_service_issuer(),
+                leeway=CLOCK_LEEWAY_SECONDS,
                 options={"require": ["exp", "iss", "sub"], "verify_aud": False},
             )
         except jwt.ExpiredSignatureError as exc:

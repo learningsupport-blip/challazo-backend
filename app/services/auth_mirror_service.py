@@ -12,9 +12,10 @@ import logging
 import time
 from typing import Any
 
-from app.exceptions import ForbiddenError, NotFoundError
+from app.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
+from app.utils.phone import ten_digit_mobile
 from app.utils.time import now_ist_iso
 
 
@@ -108,15 +109,20 @@ class AuthMirrorService:
         user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """
-        Write ``users/{id}`` from an auth service user. Non-students are skipped.
+        Write ``users/{id}`` from an auth service user.
 
         ``user_id`` is the Challazo id (``legacy_uid`` for a migrated user).
         Without it, the ``legacy_uid`` that ``GET /internal/users/{id}``
         returns is used, then the auth service id.
+
+        A doc of a Firebase account is returned untouched. A student's doc is
+        created or updated. A staff doc (any other role) gets its fields only
+        when it is created; Firestore owns them after that. Creating one raises
+        409 AUTH_SERVICE_NOT_LINKED when a Firebase account has the same email.
         """
         user_id = user_id or str(remote.get("legacy_uid") or remote.get("id") or "")
-        if not user_id or remote.get("role") != "student":
-            logger.info("Not mirroring auth service user %s (role %s)", user_id, remote.get("role"))
+        if not user_id:
+            logger.info("Not mirroring an auth service user without an id")
             return None
         if existing is None:
             existing = self.firebase.get_document(USERS, user_id)
@@ -124,15 +130,50 @@ class AuthMirrorService:
             logger.warning("users/%s belongs to a Firebase account. Not mirroring.", user_id)
             return existing
 
-        fields = mirror_fields(remote)
         now = now_ist_iso()
-        fields["updated_at"] = now
+        staff = is_staff(remote) or (existing is not None and is_staff(existing))
+        if existing and staff:
+            # Firestore owns staff data (role, custom role, approval, profile).
+            # Only note that the user was seen.
+            seen = {"auth_synced_at": int(time.time())}
+            self.firebase.update_document(USERS, user_id, seen)
+            return {**existing, **seen, "id": user_id}
         if existing:
+            fields = mirror_fields(remote)
+            fields["updated_at"] = now
             self.firebase.update_document(USERS, user_id, fields)
             return {**existing, **fields, "id": user_id}
+
+        if staff:
+            self._assert_not_a_firebase_account(remote, user_id)
+            fields = staff_mirror_fields(remote)
+        else:
+            fields = mirror_fields(remote)
+        fields["updated_at"] = now
         fields["created_at"] = remote.get("created_at") or now
         self.firebase.set_document(USERS, user_id, fields)
         return {**fields, "id": user_id}
+
+    def _assert_not_a_firebase_account(self, remote: dict[str, Any], user_id: str) -> None:
+        """
+        409 AUTH_SERVICE_NOT_LINKED when a Firebase account already has this email.
+
+        A staff user of the auth service without ``legacy_uid`` would otherwise
+        get a second ``users`` document next to their Firebase one, without
+        their role or data. Link them first (``legacy_uid``).
+        """
+        email = str(remote.get("email") or "").strip().lower()
+        if not email:
+            return
+        for doc in self.firebase.query_collection(USERS, "email", "==", email):
+            if doc.get("id") != user_id and doc.get("auth_source") != AUTH_SOURCE:
+                logger.warning(
+                    "Auth service user %s has the email of Firebase account %s", user_id, doc.get("id")
+                )
+                raise ConflictError(
+                    "This account is not linked to its Challazo account yet",
+                    code="AUTH_SERVICE_NOT_LINKED",
+                )
 
     @staticmethod
     def _is_stale(doc: dict[str, Any], claims: dict[str, Any]) -> bool:
@@ -141,16 +182,27 @@ class AuthMirrorService:
         if issued_at and synced_at and issued_at < synced_at:
             # Token is older than the last sync; the mirror already knows better.
             return False
+        # Firestore owns a staff user's role and profile: the token can't make
+        # that doc stale.
+        staff = is_staff(doc) or is_staff(claims)
         claims = with_plain_ids(claims)
         for name in _CLAIM_FIELDS:
+            if staff and name == "role":
+                continue
             if (claims.get(name) or None) != (doc.get(name) or None):
                 return True
-        if "profile_completed" in claims:
+        if "profile_completed" in claims and not staff:
             return bool(claims["profile_completed"]) != (doc.get("profile_completed") is not False)
         return False
 
 
-def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
+def is_staff(user: dict[str, Any]) -> bool:
+    """Any role but student: super_admin, admin, custom or evaluator."""
+    role = user.get("role")
+    return bool(role) and role != "student"
+
+
+def _names(remote: dict[str, Any]) -> dict[str, str]:
     first_name = str(remote.get("first_name") or "").strip()
     last_name = str(remote.get("last_name") or "").strip()
     name = str(remote.get("name") or "").strip() or f"{first_name} {last_name}".strip()
@@ -159,6 +211,39 @@ def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
         "name": name,
         "first_name": first_name,
         "last_name": last_name,
+    }
+
+
+def staff_mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
+    """
+    A new ``users`` doc for staff or an evaluator from the auth service.
+
+    Written once, when the doc is created; after that Firestore owns these
+    fields. The same shape as a staff user made in Challazo (``mobile_no`` in
+    +91 form, ``custom_role_id`` only for custom roles).
+    """
+    role = str(remote.get("role") or "")
+    mobile = ten_digit_mobile(remote.get("mobile_number") or remote.get("mobile_no"))
+    fields: dict[str, Any] = {
+        **_names(remote),
+        "role": role,
+        "custom_role_id": (remote.get("custom_role_id") or None) if role == "custom" else None,
+        "employee_id": remote.get("employee_id") or None,
+        "mobile_no": f"+91{mobile}" if mobile else None,
+        "email_verified": bool(remote.get("email_verified")),
+        "phone_verified": bool(remote.get("phone_verified")),
+        "profile_completed": remote.get("profile_completed") is not False,
+        "auth_source": AUTH_SOURCE,
+        "auth_synced_at": int(time.time()),
+    }
+    if role == "evaluator":
+        fields["approval_status"] = remote.get("approval_status") or "pending"
+    return fields
+
+
+def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **_names(remote),
         "role": "student",
         "product_id": plain_id(remote.get("product_id")),
         "product_category": remote.get("product_category"),

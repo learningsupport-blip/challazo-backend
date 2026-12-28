@@ -735,11 +735,12 @@ def test_mirror_writes_backend_fields():
     assert doc["created_at"]
 
 
-def test_mirror_skips_staff_and_firebase_owned_ids():
+def test_mirror_skips_firebase_owned_ids():
     firebase = FakeFirebase()
     mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
-    assert mirror.save(_remote_user(role="evaluator")) is None
-    assert firebase.get_document("users", STUDENT_ID) is None
+    # Staff are mirrored too now (see test_auth_service_staff.py).
+    assert mirror.save(_remote_user(role="evaluator"))["role"] == "evaluator"
+    firebase.delete_document("users", STUDENT_ID)
 
     firebase.set_document("users", STUDENT_ID, {"email": "fb@x.com", "role": "student"})
     mirror.save(_remote_user())

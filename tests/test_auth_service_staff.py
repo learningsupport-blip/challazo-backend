@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 import tests.test_forgot_password as forgot
 import tests.test_staff_profile as staff_profile
 from app.dependencies import get_access_service, get_firebase, get_user_service
-from app.exceptions import InfrastructureError
+from app.exceptions import ConflictError, InfrastructureError
 from app.main import app
 from app.middleware.auth_middleware import get_current_user, get_super_admin_user
 from app.models.access_model import (
@@ -30,6 +30,7 @@ from app.models.verification_model import (
     StaffProfileStartRequest,
 )
 from app.services.access_service import AccessService
+from app.services.auth_mirror_service import AuthMirrorService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.user_service import UserService
 from app.utils.phone import ten_digit_mobile
@@ -610,6 +611,120 @@ def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     firebase.update_user_password.assert_not_called()
+
+
+# ----- mirror ----------------------------------------------------------------
+
+
+def _remote_staff(**overrides):
+    """GET /internal/users/{id} for a staff user, as the auth service answers it."""
+    user = {
+        "id": "0b6f8c6e-0000-4000-8000-000000000009",
+        "legacy_uid": None,
+        "first_name": "Sita",
+        "last_name": "Rao",
+        "name": "Sita Rao",
+        "email": "Sita@Example.com",
+        "role": "custom",
+        "custom_role_id": "campus-team",
+        "employee_id": "NW0001",
+        "mobile_no": "9876543210",
+        "mobile_number": "9876543210",
+        "approval_status": None,
+        "profile_completed": True,
+        "email_verified": True,
+        "phone_verified": True,
+        "is_active": True,
+    }
+    user.update(overrides)
+    return user
+
+
+def _mirror(firebase=None):
+    firebase = firebase or FakeFirebase()
+    return firebase, AuthMirrorService(firebase=firebase, client=RecordingClient())
+
+
+def test_mirror_creates_a_staff_doc_like_a_challazo_staff_user():
+    firebase, mirror = _mirror()
+
+    mirror.save(_remote_staff(), user_id="auth-1")
+
+    doc = firebase.get_document("users", "auth-1")
+    assert doc["role"] == "custom"
+    assert doc["custom_role_id"] == "campus-team"
+    assert doc["email"] == "sita@example.com"
+    assert doc["employee_id"] == "NW0001"
+    assert doc["mobile_no"] == "+919876543210"
+    assert doc["profile_completed"] is True
+    assert doc["phone_verified"] is True
+    assert doc["auth_source"] == "auth_service"
+    assert "approval_status" not in doc
+
+
+def test_mirror_staff_role_details():
+    firebase, mirror = _mirror()
+
+    mirror.save(_remote_staff(role="admin", custom_role_id=None), user_id="admin-1")
+    mirror.save(_remote_staff(role="evaluator", email="e@x.com"), user_id="eval-1")
+    mirror.save(_remote_staff(role="super_admin", email="s@x.com"), user_id="super-1")
+
+    assert firebase.get_document("users", "admin-1")["custom_role_id"] is None
+    # An evaluator the auth service sent without a status waits for approval.
+    assert firebase.get_document("users", "eval-1")["approval_status"] == "pending"
+    assert firebase.get_document("users", "super-1")["role"] == "super_admin"
+
+
+def test_mirror_never_overwrites_staff_fields():
+    firebase, mirror = _mirror()
+    firebase.set_document(
+        "users",
+        "auth-1",
+        {
+            "role": "admin",
+            "custom_role_id": None,
+            "profile_completed": False,
+            "employee_id": "OLD",
+            "auth_source": "auth_service",
+        },
+    )
+
+    saved = mirror.save(_remote_staff(), user_id="auth-1")
+
+    doc = firebase.get_document("users", "auth-1")
+    assert (doc["role"], doc["custom_role_id"]) == ("admin", None)
+    assert doc["profile_completed"] is False
+    assert doc["employee_id"] == "OLD"
+    assert doc["auth_synced_at"]
+    assert saved["role"] == "admin"
+
+
+def test_mirror_returns_a_firebase_staff_doc_untouched():
+    firebase, mirror = _mirror()
+    firebase.set_document("users", "fb-1", {"role": "admin", "email": "a@x.com"})
+
+    assert mirror.save(_remote_staff(), user_id="fb-1") == {"role": "admin", "email": "a@x.com"}
+    assert firebase.get_document("users", "fb-1") == {"role": "admin", "email": "a@x.com"}
+
+
+def test_staff_doc_is_not_stale_over_role_or_profile():
+    doc = {"role": "custom", "custom_role_id": "campus-team", "profile_completed": False}
+    claims = {"role": "admin", "profile_completed": True, "iat": 10}
+    assert AuthMirrorService._is_stale(doc, claims) is False
+    # A student's doc still follows the token.
+    student = {"role": "student", "profile_completed": False}
+    assert AuthMirrorService._is_stale(student, {"role": "student", "profile_completed": True})
+
+
+def test_new_staff_doc_with_a_firebase_accounts_email_is_refused():
+    firebase, mirror = _mirror()
+    firebase.set_document("users", "fb-1", {"role": "admin", "email": "sita@example.com"})
+
+    with pytest.raises(ConflictError) as exc:
+        mirror.save(_remote_staff(), user_id="auth-1")
+
+    assert exc.value.code == "AUTH_SERVICE_NOT_LINKED"
+    assert firebase.get_document("users", "auth-1") is None
 
 
 def _sync_roles_client(session):

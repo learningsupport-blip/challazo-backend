@@ -209,6 +209,12 @@ def _names(remote: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _plus_91(remote: dict[str, Any]) -> str | None:
+    """The auth service's 10-digit mobile in the +91 form Firestore keeps."""
+    mobile = ten_digit_mobile(remote.get("mobile_number") or remote.get("mobile_no"))
+    return f"+91{mobile}" if mobile else None
+
+
 def staff_mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
     """
     A new ``users`` doc for staff or an evaluator from the auth service.
@@ -218,13 +224,12 @@ def staff_mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
     +91 form, ``custom_role_id`` only for custom roles).
     """
     role = str(remote.get("role") or "")
-    mobile = ten_digit_mobile(remote.get("mobile_number") or remote.get("mobile_no"))
     fields: dict[str, Any] = {
         **_names(remote),
         "role": role,
         "custom_role_id": (remote.get("custom_role_id") or None) if role == "custom" else None,
         "employee_id": remote.get("employee_id") or None,
-        "mobile_no": f"+91{mobile}" if mobile else None,
+        "mobile_no": _plus_91(remote),
         "email_verified": bool(remote.get("email_verified")),
         "phone_verified": bool(remote.get("phone_verified")),
         "profile_completed": remote.get("profile_completed") is not False,
@@ -245,7 +250,7 @@ def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
         "university_id": plain_id(remote.get("university_id")),
         "batch_id": plain_id(remote.get("batch_id")),
         "niat_id": remote.get("niat_id"),
-        "mobile_number": remote.get("mobile_no"),
+        "mobile_no": _plus_91(remote),
         "profile_completed": remote.get("profile_completed") is not False,
         "approval_status": remote.get("approval_status") or "approved",
         "auth_source": AUTH_SOURCE,

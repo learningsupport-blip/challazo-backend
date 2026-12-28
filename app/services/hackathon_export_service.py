@@ -27,6 +27,7 @@ from app.services.submission.base import SubmissionServiceBase
 from app.services.team_service import TEAMS
 from app.services.user_service import UserService
 from app.utils.hackathon_round import requirement_id_on_round, resolve_team_bounds, round_title
+from app.utils.phone import stored_mobile
 from app.utils.time import now_ist, now_ist_iso
 
 
@@ -376,7 +377,7 @@ class HackathonExportService:
             submitter.get("niat_id") if submitter else "",
             submitter.get("college_id") if submitter else "",
             submitter.get("college_type") if submitter else "",
-            submitter.get("mobile_no") if submitter else "",
+            stored_mobile(submitter) if submitter else "",
             submitter.get("university") if submitter else "",
             *member_cells,
             submission.get("theme_id") or "",

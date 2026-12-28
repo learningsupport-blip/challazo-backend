@@ -47,7 +47,7 @@ from app.services.university_service import UniversityService
 from app.services.user_service import UserService
 from app.utils.ids import new_uuid
 from app.utils.otp import generate_otp, hash_otp, otp_matches
-from app.utils.phone import normalize_e164, ten_digit_mobile
+from app.utils.phone import normalize_e164, stored_mobile, ten_digit_mobile
 from app.utils.time import now_ist, now_ist_iso, parse_to_ist
 
 
@@ -717,7 +717,7 @@ class VerificationService:
             raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
 
         email = str(user.get("email") or "").strip().lower()
-        phone = str(user.get("mobile_no") or "").strip()
+        phone = stored_mobile(user)
         if due["mobile"] and not phone:
             raise BadRequestError(
                 "This account has no mobile number to verify",
@@ -763,7 +763,7 @@ class VerificationService:
         config = AppSettingsService(firebase=self.firebase).get_registration_config()
         due = verification_due_for(user, config)
         email = str(user.get("email") or "").strip().lower()
-        phone = str(user.get("mobile_no") or "").strip()
+        phone = stored_mobile(user)
         session_email = str(session.get("email") or "").strip().lower()
         session_phone = str(session.get("phone") or "").strip()
         if due["email"] and (not session.get("email_verified") or session_email != email):
@@ -1065,7 +1065,7 @@ class VerificationService:
 
     @staticmethod
     def _profile_phone_e164(user: dict[str, Any]) -> str | None:
-        stored = str(user.get("mobile_no") or "").strip()
+        stored = stored_mobile(user)
         if not stored:
             return None
         try:
@@ -1080,7 +1080,7 @@ class VerificationService:
 
     @staticmethod
     def _user_phone_matches(user: dict[str, Any], submitted: str) -> bool:
-        stored = str(user.get("mobile_no") or "").strip()
+        stored = stored_mobile(user)
         if not stored or not submitted:
             return False
         candidates = {submitted}

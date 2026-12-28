@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 _E164 = re.compile(r"^\+[1-9]\d{7,14}$")
 
@@ -40,3 +41,11 @@ def ten_digit_mobile(value: str | None) -> str:
     if raw.startswith("+91"):
         raw = raw[3:]
     return raw
+
+
+def stored_mobile(user: dict[str, Any]) -> str:
+    """
+    The mobile on a ``users`` doc. ``mobile_no``, or ``mobile_number`` on
+    docs the auth service mirror wrote before it used ``mobile_no``.
+    """
+    return str(user.get("mobile_no") or user.get("mobile_number") or "").strip()

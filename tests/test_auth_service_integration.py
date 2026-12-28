@@ -43,6 +43,7 @@ from app.services.auth_service_tokens import (
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
+from app.utils.phone import stored_mobile
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
@@ -806,11 +807,28 @@ def test_mirror_writes_backend_fields():
     assert doc["email"] == "asha@example.com"
     assert doc["first_name"] == "Asha"
     assert doc["last_name"] == "Rao"
-    assert doc["mobile_number"] == "+919876543210"
+    assert doc["mobile_no"] == "+919876543210"
+    assert "mobile_number" not in doc
     assert doc["niat_id"] == "N123"
     assert doc["auth_source"] == "auth_service"
     assert doc["profile_completed"] is True
     assert doc["created_at"]
+
+
+def test_mirror_writes_the_10_digit_mobile_as_mobile_no():
+    firebase = FakeFirebase()
+    mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
+    mirror.save(_remote_user(mobile_no=None, mobile_number="9876543210"))
+    assert firebase.get_document("users", STUDENT_ID)["mobile_no"] == "+919876543210"
+
+
+def test_older_mirror_docs_still_give_their_mobile():
+    old_doc = {"id": STUDENT_ID, "role": "student", "mobile_number": "+919876543210"}
+    assert stored_mobile(old_doc) == "+919876543210"
+    assert stored_mobile({**old_doc, "mobile_no": "+919000000000"}) == "+919000000000"
+    assert stored_mobile({"id": "x"}) == ""
+    assert UserService._user_matches_search(old_doc, "43210")
+    assert UserService.to_user_response(STUDENT_ID, old_doc).mobile_no == "+919876543210"
 
 
 def test_mirror_skips_firebase_owned_ids():

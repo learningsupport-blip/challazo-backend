@@ -111,7 +111,7 @@ class AuthServiceClient:
         return jwks
 
     def fetch_user(self, user_id: str) -> dict[str, Any] | None:
-        """``GET /internal/users/{id}``. None when the auth service does not know the id."""
+        """``GET /internal/users/{id}`` (auth service id or legacy_uid). None when unknown."""
         try:
             response = self.session.get(
                 f"{auth_service_url()}/internal/users/{user_id}",

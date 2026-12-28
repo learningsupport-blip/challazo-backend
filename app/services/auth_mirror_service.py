@@ -110,10 +110,11 @@ class AuthMirrorService:
         """
         Write ``users/{id}`` from an auth service user. Non-students are skipped.
 
-        ``user_id`` is the Challazo id (``legacy_uid`` for a migrated user);
-        without it the auth service id is used.
+        ``user_id`` is the Challazo id (``legacy_uid`` for a migrated user).
+        Without it, the ``legacy_uid`` that ``GET /internal/users/{id}``
+        returns is used, then the auth service id.
         """
-        user_id = user_id or str(remote.get("id") or "")
+        user_id = user_id or str(remote.get("legacy_uid") or remote.get("id") or "")
         if not user_id or remote.get("role") != "student":
             logger.info("Not mirroring auth service user %s (role %s)", user_id, remote.get("role"))
             return None

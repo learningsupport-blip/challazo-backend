@@ -31,6 +31,7 @@ from app.utils.auth_service_user_migration import (  # noqa: E402
     MigrationError,
     apply_plan,
     build_plan,
+    format_import_results,
     format_summary,
     load_auth_export,
     write_report,
@@ -113,15 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Catalog sent: {len(catalog['products'])} products, "
         f"{len(catalog['universities'])} universities, {len(catalog['batches'])} batches"
     )
-    for number, result in enumerate(results, start=1):
-        # Only plain counts and messages from the answer; never anything nested.
-        details = ", ".join(
-            f"{key}={value}"
-            for key, value in result.items()
-            if isinstance(value, (int, str, bool)) and "hash" not in key and "salt" not in key
-        )
-        print(f"Batch {number}: sent" + (f" ({details})" if details else ""))
-    print(f"Imported {len(plan.users)} users in {len(results)} batches.")
+    print(f"Sent {len(plan.users)} users in {len(results)} batches. The auth service reports:")
+    print(format_import_results(results))
     return 0
 
 

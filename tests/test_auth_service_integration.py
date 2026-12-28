@@ -844,6 +844,17 @@ def test_migrated_user_without_profile_is_mirrored_under_legacy_uid():
     assert firebase.get_document("users", STUDENT_ID) is None
 
 
+def test_mirror_uses_legacy_uid_from_internal_user():
+    # GET /internal/users/{id} returns legacy_uid for a migrated user.
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(users={STUDENT_ID: _remote_user(legacy_uid=LEGACY_UID)})
+
+    AuthMirrorService(firebase=firebase, client=fake).sync_user(STUDENT_ID)
+
+    assert firebase.get_document("users", LEGACY_UID)["email"] == "asha@example.com"
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+
 def test_login_mirror_uses_legacy_uid():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(

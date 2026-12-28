@@ -174,7 +174,7 @@ The separate challazo-auth-service can run next to the login above. Nothing is r
 
 `scripts/migrate_users_to_auth_service.py` copies every Firebase login to the auth service through `POST /internal/users/import` (`X-Internal-Secret`, at most 500 users per request). It joins the Firebase Auth export and the Firestore `users` collection by uid (`localId` = document id):
 
-- A login with a profile is sent with `legacy_uid` (the uid), `email`, `first_name`, `last_name`, `role`, `product_id`, `university_id`, `batch_id`, `niat_id`, `mobile_number`, `profile_completed`, `approval_status`, `is_active` (false when the Firebase account is disabled), `created_at`, `firebase_password_hash` and `firebase_salt`.
+- A login with a profile is sent with `legacy_uid` (the uid), `email`, `first_name`, `last_name`, `role` (a custom staff user as `role: "custom"` plus `custom_role_id`), `product_id`, `university_id`, `batch_id`, `niat_id`, `mobile_number`, `profile_completed`, `approval_status`, `is_active` (false when the Firebase account is disabled), `created_at`, `firebase_password_hash` and `firebase_salt`.
 - A login without a profile is sent with only `legacy_uid`, `email`, the name if Firebase has one, and the hash and salt. The auth service imports it as a student with `profile_completed = false`.
 - A profile without a login is listed in the report and not sent. So are logins with no email, an unknown role, or an email another login also uses.
 
@@ -189,7 +189,7 @@ python scripts/migrate_users_to_auth_service.py users.json --env-file .env.devel
 python scripts/migrate_users_to_auth_service.py users.json --apply --env-file .env.development.local
 ```
 
-`--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET` (plus the usual `FIREBASE_*` settings). Use `--report <path>` to write the report elsewhere. The report has one row per user (`legacy_uid`, `email`, `role`, `action`, `has_password`, `problems`) and no hashes; it does hold emails, so don't commit or share it. Password hashes are never printed or written. If a batch fails, the script stops and says how many users were already sent.
+`--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET` (plus the usual `FIREBASE_*` settings). Use `--report <path>` to write the report elsewhere. The report has one row per user (`legacy_uid`, `email`, `role`, `action`, `has_password`, `problems`) and no hashes; it does hold emails, so don't commit or share it. Password hashes are never printed or written. If a batch fails, the script stops and says how many users were already sent. After the import it prints the auth service's own answer, summed over the batches: `total`, `created`, `updated`, `matched_existing` (an account the auth service already had, such as its Super Admin, now linked by `legacy_uid`) and `skipped`, then one line per problem (`result legacy_uid email: reason`). Running it again is safe: the auth service finds users by `legacy_uid`, then email, and updates them.
 
 After the import, the auth service's tokens carry `legacy_uid`, which this backend uses as the user id (see **Tokens** above), so migrated users keep all their data.
 

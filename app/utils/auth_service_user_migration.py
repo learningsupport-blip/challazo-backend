@@ -135,6 +135,12 @@ def _user_with_profile(
     if role not in ROLES:
         row.problems.append(f"unknown role {role!r}")
         return row, None
+    # A custom staff role is sent as role "custom" plus the role's id (its key);
+    # the auth service looks it up in its roles table.
+    custom_role_id = str(profile.get("custom_role_id") or "").strip() or None
+    if role == "custom" and not custom_role_id:
+        row.problems.append("role custom without custom_role_id")
+        return row, None
 
     approval_status = profile.get("approval_status")
     if approval_status is not None and approval_status not in APPROVAL_STATUSES:
@@ -148,6 +154,7 @@ def _user_with_profile(
         "first_name": first_name,
         "last_name": last_name,
         "role": role,
+        "custom_role_id": custom_role_id if role == "custom" else None,
         "product_id": profile.get("product_id"),
         "university_id": profile.get("university_id"),
         "batch_id": profile.get("batch_id"),
@@ -270,6 +277,39 @@ def format_summary(plan: MigrationPlan) -> str:
         f"  profile without login:  {no_login}",
         f"Rows with a problem:      {with_problems}",
     ]
+    return "\n".join(lines)
+
+
+# What POST /internal/users/import answers: counts, and a problems list of
+# {legacy_uid, email, result, reason} (result: created, updated,
+# matched_existing or skipped). It never carries password hashes.
+IMPORT_COUNTS = ("total", "created", "updated", "matched_existing", "skipped")
+
+
+def format_import_results(results: list[dict[str, Any]]) -> str:
+    """The import's own counts (summed over the batches) and its problem lines."""
+    totals = {name: 0 for name in IMPORT_COUNTS}
+    problems: list[dict[str, Any]] = []
+    for result in results:
+        for name in IMPORT_COUNTS:
+            value = result.get(name)
+            if isinstance(value, int):
+                totals[name] += value
+        found = result.get("problems")
+        if isinstance(found, list):
+            problems.extend(item for item in found if isinstance(item, dict))
+
+    lines = [f"{name + ':':<18}{totals[name]}" for name in IMPORT_COUNTS]
+    lines.append(f"{'problems:':<18}{len(problems)}")
+    for item in problems:
+        lines.append(
+            "  {result} {legacy_uid} {email}: {reason}".format(
+                result=item.get("result") or "?",
+                legacy_uid=item.get("legacy_uid") or "-",
+                email=item.get("email") or "-",
+                reason=item.get("reason") or "",
+            )
+        )
     return "\n".join(lines)
 
 

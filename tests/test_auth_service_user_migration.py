@@ -89,6 +89,7 @@ def test_login_with_profile_maps_every_field():
         "first_name": "Asha",
         "last_name": "Rao",
         "role": "student",
+        "custom_role_id": None,
         "product_id": "p1",
         "university_id": "u1",
         "batch_id": "b1",
@@ -126,6 +127,22 @@ def test_staff_disabled_and_incomplete_profile():
     assert user["is_active"] is False
     # No Firestore created_at: the Firebase account's creation time.
     assert user["created_at"] == "2025-01-01T00:00:00+00:00"
+
+
+def test_custom_staff_role_is_sent_with_its_role_id():
+    plan = build_plan(
+        [_login("staff-1", "t@x.com"), _login("staff-2", "u@x.com")],
+        [
+            _profile("staff-1", email="t@x.com", role="custom", custom_role_id="theme-editor"),
+            _profile("staff-2", email="u@x.com", role="custom"),
+        ],
+    )
+    sent = _by_uid(plan)
+    assert sent["staff-1"]["role"] == "custom"
+    assert sent["staff-1"]["custom_role_id"] == "theme-editor"
+    # The auth service would skip it too; say so in the dry run.
+    assert "staff-2" not in sent
+    assert _row(plan, "staff-2").problems == ["role custom without custom_role_id"]
 
 
 def test_login_without_profile_sends_only_login_fields():
@@ -257,7 +274,19 @@ class RecordingClient(AuthServiceClient):
         self.calls.append(("import", len(users)))
         if self.fail_on_batch == sum(1 for call in self.calls if call[0] == "import"):
             raise InfrastructureError("User import failed with 500")
-        return {"imported": len(users)}
+        return _import_response(total=len(users), created=len(users))
+
+
+def _import_response(total=0, created=0, updated=0, matched_existing=0, skipped=0, problems=()):
+    """Shaped like the auth service's UserImportResponse."""
+    return {
+        "total": total,
+        "created": created,
+        "updated": updated,
+        "matched_existing": matched_existing,
+        "skipped": skipped,
+        "problems": list(problems),
+    }
 
 
 def _big_plan(count):
@@ -271,7 +300,60 @@ def test_apply_syncs_catalog_then_sends_batches_of_500():
     client = RecordingClient()
     results = apply_plan(_big_plan(1001), client, CATALOG)
     assert client.calls == [("catalog", 1), ("import", 500), ("import", 500), ("import", 1)]
-    assert results == [{"imported": 500}, {"imported": 500}, {"imported": 1}]
+    assert [result["created"] for result in results] == [500, 500, 1]
+
+
+def test_import_results_sum_counts_and_list_problems():
+    text = migration.format_import_results(
+        [
+            _import_response(
+                total=500,
+                created=497,
+                updated=1,
+                matched_existing=1,
+                skipped=1,
+                problems=[
+                    {
+                        "legacy_uid": "uid-7",
+                        "email": "admin@x.com",
+                        "result": "matched_existing",
+                        "reason": "matched an existing user of this service; set legacy_uid",
+                    },
+                    {
+                        "legacy_uid": "uid-9",
+                        "email": "t@x.com",
+                        "result": "skipped",
+                        "reason": "unknown role: theme-editor",
+                    },
+                ],
+            ),
+            _import_response(
+                total=3,
+                created=2,
+                skipped=1,
+                problems=[
+                    {
+                        "legacy_uid": "uid-12",
+                        "email": None,
+                        "result": "skipped",
+                        "reason": "email is required",
+                    },
+                ],
+            ),
+        ]
+    )
+    assert text.splitlines() == [
+        "total:            503",
+        "created:          499",
+        "updated:          1",
+        "matched_existing: 1",
+        "skipped:          2",
+        "problems:         3",
+        "  matched_existing uid-7 admin@x.com: "
+        "matched an existing user of this service; set legacy_uid",
+        "  skipped uid-9 t@x.com: unknown role: theme-editor",
+        "  skipped uid-12 -: email is required",
+    ]
 
 
 def test_apply_stops_at_a_failed_batch():
@@ -291,10 +373,11 @@ def test_failed_catalog_sync_sends_no_users():
 
 def test_import_users_client_call():
     session = MagicMock()
-    session.request.return_value = MagicMock(status_code=200, json=lambda: {"imported": 1})
+    answer = _import_response(total=1, created=1)
+    session.request.return_value = MagicMock(status_code=200, json=lambda: answer)
     client = AuthServiceClient(session=session)
 
-    assert client.import_users([{"legacy_uid": "uid-1"}]) == {"imported": 1}
+    assert client.import_users([{"legacy_uid": "uid-1"}]) == answer
     call = session.request.call_args
     assert call.args == ("POST", "http://auth.test/internal/users/import")
     assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
@@ -373,5 +456,7 @@ def test_script_apply_sends_catalog_and_users(tmp_path, capsys):
     assert client.calls[0][0] == "catalog"
     assert client.calls[1] == ("import", 1)
     out = capsys.readouterr().out
-    assert "Batch 1: sent (imported=1)" in out
+    assert "Sent 1 users in 1 batches. The auth service reports:" in out
+    assert "created:          1" in out
+    assert "problems:         0" in out
     assert HASH not in out

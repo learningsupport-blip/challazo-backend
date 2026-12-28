@@ -37,6 +37,7 @@ from app.models.verification_model import (
     StudentProfileStartRequest,
     RegisterStartRequest,
     VerifyPhoneTokenRequest,
+    require_strong_password,
     validate_nxtwave_email,
 )
 from app.services.email_service import EmailService, get_email_service
@@ -47,7 +48,7 @@ from app.services.university_service import UniversityService
 from app.services.user_service import UserService
 from app.utils.ids import new_uuid
 from app.utils.otp import generate_otp, hash_otp, otp_matches
-from app.utils.phone import normalize_e164
+from app.utils.phone import normalize_e164, stored_mobile, ten_digit_mobile
 from app.utils.time import now_ist, now_ist_iso, parse_to_ist
 
 
@@ -142,7 +143,9 @@ class VerificationService:
         email = request.email
         user = self.user_service.find_by_field("email", email)
         user_id = str((user or {}).get("id") or "").strip()
-        if not user or not user_id:
+        # The password of an auth service user is not in Firebase: the
+        # frontend sends them to the auth service reset on this 404.
+        if not user or not user_id or user.get("auth_source") == "auth_service":
             raise NotFoundError(
                 "No account found with this email",
                 code="ACCOUNT_NOT_FOUND",
@@ -180,7 +183,14 @@ class VerificationService:
         }
 
     def reset_password(self, request: ForgotPasswordResetRequest) -> dict[str, Any]:
-        """Update Firebase Auth password after email and phone are verified."""
+        """
+        Update the password after email and phone are verified.
+
+        The auth service gets it first (``PUT /internal/users/{id}/password``;
+        a user it doesn't have is skipped). If that fails, AuthServiceCallError
+        is raised and the Firebase password is not changed.
+        """
+        require_strong_password(request.new_password)
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_PASSWORD_RESET)
         session_email, session_phone = self._require_verified_identifiers(session)
@@ -208,6 +218,8 @@ class VerificationService:
                 code="IDENTIFIER_MISMATCH",
             )
 
+        # The auth service first: if it refuses, the old password still works in both.
+        self.user_service.auth_service.set_password(user_id, request.new_password)
         try:
             self.firebase.update_user_password(user_id, request.new_password)
         except ValueError as exc:
@@ -707,7 +719,7 @@ class VerificationService:
             raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
 
         email = str(user.get("email") or "").strip().lower()
-        phone = str(user.get("mobile_no") or "").strip()
+        phone = stored_mobile(user)
         if due["mobile"] and not phone:
             raise BadRequestError(
                 "This account has no mobile number to verify",
@@ -753,7 +765,7 @@ class VerificationService:
         config = AppSettingsService(firebase=self.firebase).get_registration_config()
         due = verification_due_for(user, config)
         email = str(user.get("email") or "").strip().lower()
-        phone = str(user.get("mobile_no") or "").strip()
+        phone = stored_mobile(user)
         session_email = str(session.get("email") or "").strip().lower()
         session_phone = str(session.get("phone") or "").strip()
         if due["email"] and (not session.get("email_verified") or session_email != email):
@@ -849,6 +861,18 @@ class VerificationService:
         if taken and taken.get("id") != user_id:
             raise ConflictError("Employee ID is already registered", code="EMPLOYEE_ID_TAKEN")
 
+        # Must reach the auth service: its login checks profile_completed too.
+        # Sent first, so a failure leaves the profile open in both places.
+        self.user_service.auth_service.update_user(
+            user_id,
+            {
+                "profile_completed": True,
+                "employee_id": employee_id,
+                "mobile_number": ten_digit_mobile(request.mobile_number),
+                "email_verified": email_on,
+                "phone_verified": phone_on,
+            },
+        )
         self.user_service.update_user(
             user_id,
             {
@@ -1043,7 +1067,7 @@ class VerificationService:
 
     @staticmethod
     def _profile_phone_e164(user: dict[str, Any]) -> str | None:
-        stored = str(user.get("mobile_no") or "").strip()
+        stored = stored_mobile(user)
         if not stored:
             return None
         try:
@@ -1058,7 +1082,7 @@ class VerificationService:
 
     @staticmethod
     def _user_phone_matches(user: dict[str, Any], submitted: str) -> bool:
-        stored = str(user.get("mobile_no") or "").strip()
+        stored = stored_mobile(user)
         if not stored or not submitted:
             return False
         candidates = {submitted}

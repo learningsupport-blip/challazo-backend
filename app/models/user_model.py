@@ -320,8 +320,9 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     """Schema for changing the authenticated user's password."""
 
-    new_password: str = Field(..., min_length=6, max_length=128)
-    confirm_new_password: str = Field(..., min_length=6, max_length=128)
+    # The strength rule is checked by the route: 400 WEAK_PASSWORD.
+    new_password: str = Field(..., min_length=1, max_length=128)
+    confirm_new_password: str = Field(..., min_length=1, max_length=128)
     current_password: Optional[str] = Field(
         None,
         min_length=6,

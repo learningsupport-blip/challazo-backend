@@ -15,6 +15,7 @@ from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.services.product_service import ProductService, normalize_product_category
 from app.services.university_service import UniversityService
+from app.utils.phone import stored_mobile
 from app.utils.time import now_ist, now_ist_iso, parse_to_ist
 
 
@@ -384,7 +385,7 @@ class UserService:
             user.get("college_id"),
             user.get("employee_id"),
             user.get("id"),
-            user.get("mobile_no"),
+            stored_mobile(user),
         )
         if any(needle in str(value or "").lower() for value in haystacks):
             return True
@@ -395,7 +396,7 @@ class UserService:
         query_digits = UserService._phone_digits(needle)
         if not query_digits:
             return False
-        stored_digits = UserService._phone_digits(str(user.get("mobile_no") or ""))
+        stored_digits = UserService._phone_digits(stored_mobile(user))
         return bool(stored_digits) and query_digits in stored_digits
 
     @staticmethod
@@ -409,6 +410,15 @@ class UserService:
                 return ""
         return "".join(digits)
 
+    def update_name(self, user_id: str, name: str) -> None:
+        """Save the display name, then send it to the auth service (best effort)."""
+        self.update_user(user_id, {"name": name})
+        first_name, _, last_name = name.strip().partition(" ")
+        if first_name:
+            self.auth_service.try_update_user(
+                user_id, {"first_name": first_name, "last_name": last_name.strip()}
+            )
+
     def get_evaluators(
         self, approval_status: Optional[ApprovalStatus] = None
     ) -> list[dict[str, Any]]:
@@ -419,16 +429,22 @@ class UserService:
         return users
 
     def approve_evaluator(self, user_id: str) -> dict[str, Any]:
-        """Approve a pending evaluator account."""
+        """
+        Approve a pending evaluator account.
+
+        The approval is then sent to the auth service. A failure there is only
+        logged; approving again sends it again, so an approved evaluator is
+        accepted too.
+        """
         user_data = self.get_user(user_id)
         if not user_data:
             raise NotFoundError("User not found")
         if user_data.get("role") != "evaluator":
             raise ValueError("User is not an evaluator")
-        if user_data.get("approval_status") == "approved":
-            raise ValueError("Evaluator is already approved")
 
-        self.update_user(user_id, {"approval_status": "approved"})
+        if user_data.get("approval_status") != "approved":
+            self.update_user(user_id, {"approval_status": "approved"})
+        self.auth_service.try_update_user(user_id, {"approval_status": "approved"})
         updated = self.get_user(user_id)
         if not updated:
             raise InfrastructureError("Failed to load updated evaluator profile")
@@ -474,6 +490,9 @@ class UserService:
         Submissions they were assigned are unassigned so another evaluator can
         take them. Their id is also taken off each hackathon's evaluator list.
         The submissions themselves stay.
+
+        Like a student, the evaluator is deleted in the auth service first;
+        any failure there raises AuthServiceCallError and nothing is touched.
         """
         user = self.get_user(user_id)
         if not user:
@@ -483,6 +502,8 @@ class UserService:
                 "Only an evaluator can be deleted from Evaluator Management",
                 code="NOT_AN_EVALUATOR",
             )
+        if self.auth_service.enabled or user.get("auth_source") == "auth_service":
+            self.auth_service.delete_user(user_id)
         self._detach_evaluator(user_id)
         self.delete_user(user_id)
 
@@ -641,7 +662,7 @@ class UserService:
                 else None
             ),
             employee_id=user_data.get("employee_id"),
-            mobile_no=user_data.get("mobile_no"),
+            mobile_no=stored_mobile(user_data) or None,
             team_name=user_data.get("team_name"),
             university=user_data.get("university"),
             university_id=user_data.get("university_id"),

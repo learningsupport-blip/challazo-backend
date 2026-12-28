@@ -29,6 +29,7 @@ from typing import Any, Iterable
 
 from app.exceptions import InfrastructureError
 from app.services.auth_service_client import USER_IMPORT_BATCH_SIZE, AuthServiceClient
+from app.utils.phone import ten_digit_mobile
 
 
 ROLES = frozenset({"super_admin", "admin", "custom", "evaluator", "student"})
@@ -159,12 +160,18 @@ def _user_with_profile(
         "university_id": profile.get("university_id"),
         "batch_id": profile.get("batch_id"),
         "niat_id": profile.get("niat_id"),
-        "mobile_number": profile.get("mobile_number"),
+        # Firestore keeps it as mobile_no (+91...); the auth service wants 10 digits.
+        "mobile_number": ten_digit_mobile(profile.get("mobile_no") or profile.get("mobile_number"))
+        or None,
         "profile_completed": profile.get("profile_completed") is not False,
         "approval_status": approval_status,
         "is_active": not account.get("disabled", False),
         "created_at": _created_at(profile, account),
     }
+    if role != "student":
+        # The staff first-login profile: the auth service needs it to let them in.
+        user["employee_id"] = str(profile.get("employee_id") or "").strip() or None
+        user["phone_verified"] = bool(profile.get("phone_verified"))
     user.update(_password(account, row))
     row.action = IMPORT
     return row, user
@@ -320,12 +327,23 @@ def apply_plan(
     plan: MigrationPlan,
     client: AuthServiceClient,
     catalog: dict[str, list[dict[str, Any]]],
+    roles: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Sync the catalog, then import the users in batches of 500. Returns each batch's answer."""
+    """
+    Sync the catalog, then the custom roles, then import the users in batches
+    of 500. Returns each batch's answer.
+
+    Roles go before users: a custom-role user is imported with a role id the
+    auth service must already have.
+    """
     try:
         client.sync_catalog(catalog)
     except InfrastructureError as exc:
         raise MigrationError(f"Catalog sync failed, no users were sent: {exc.detail}") from exc
+    try:
+        client.sync_roles(roles)
+    except InfrastructureError as exc:
+        raise MigrationError(f"Role sync failed, no users were sent: {exc.detail}") from exc
 
     results = []
     for start in range(0, len(plan.users), USER_IMPORT_BATCH_SIZE):

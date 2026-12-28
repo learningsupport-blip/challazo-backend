@@ -15,7 +15,12 @@ from app.exceptions import (
     http_exception_from_app_error,
     http_exception_from_value_error,
 )
-from app.dependencies import get_product_service, get_university_service, get_user_service
+from app.dependencies import (
+    get_access_service,
+    get_product_service,
+    get_university_service,
+    get_user_service,
+)
 from app.middleware.auth_middleware import get_admin_user, get_super_admin_user
 from app.models.user_model import (
     AdminOverviewResponse,
@@ -24,6 +29,7 @@ from app.models.user_model import (
     UserResponse,
     UserUpdate,
 )
+from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, auth_service_enabled
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
@@ -287,10 +293,15 @@ async def delete_evaluator(
     Super Admin removes an evaluator from Evaluator Management.
 
     Deletes the Firestore profile and the Firebase Auth login. Assigned
-    submissions are left in place and become unassigned.
+    submissions are left in place and become unassigned. With the auth
+    service on, the evaluator is deleted there first; if that fails nothing
+    is deleted (502/504).
     """
     _ = super_admin
-    await run_sync(user_service.delete_evaluator_account, user_id)
+    try:
+        await run_sync(user_service.delete_evaluator_account, user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return {"message": "User deleted successfully"}
 
 
@@ -302,6 +313,9 @@ async def approve_evaluator(
 ) -> UserResponse:
     """
     Approve a pending evaluator registration.
+
+    Approving an approved evaluator is fine: it sends the approval to the
+    auth service again.
     """
     try:
         updated_user = await run_sync(user_service.approve_evaluator, user_id)
@@ -370,12 +384,8 @@ async def update_user(
                 detail="User not found",
             )
 
-        update_data = {}
         if data.name is not None:
-            update_data["name"] = data.name
-
-        if update_data:
-            await run_sync(user_service.update_user, user_id, update_data)
+            await run_sync(user_service.update_name, user_id, data.name)
 
         updated_user = await run_sync(user_service.get_user, user_id)
         if not updated_user:
@@ -461,3 +471,35 @@ async def sync_auth_service_catalog(
         "universities": len(catalog["universities"]),
         "batches": len(catalog["batches"]),
     }
+
+
+@router.post("/auth-service/sync-roles", status_code=200)
+async def sync_auth_service_roles(
+    super_admin: CurrentUser = Depends(get_super_admin_user),
+    access: AccessService = Depends(get_access_service),
+) -> dict:
+    """
+    Send every custom role to the auth service (``POST /internal/roles/sync``).
+
+    Built-in roles are left out. Role edits are already sent one by one; use
+    this the first time or after a failed call. The answer is the auth
+    service's: ``total``, ``created``, ``updated``, ``skipped`` and
+    ``problems``. ``400 AUTH_SERVICE_NOT_CONFIGURED`` when ``AUTH_SERVICE_URL``
+    is empty, ``502 AUTH_SERVICE_SYNC_FAILED`` when the call fails.
+    """
+    _ = super_admin
+    if not auth_service_enabled():
+        raise BadRequestError(
+            "AUTH_SERVICE_URL is not set on this server",
+            code="AUTH_SERVICE_NOT_CONFIGURED",
+        )
+    roles = await run_sync(access.roles_for_sync)
+    try:
+        result = await run_sync(access.auth_service.sync_roles, roles)
+    except InfrastructureError as exc:
+        logger.warning("Role sync failed: %s", exc.detail)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "AUTH_SERVICE_SYNC_FAILED", "message": exc.detail},
+        ) from exc
+    return {"message": "Roles sent to the auth service", **result}

@@ -13,6 +13,8 @@ from app.models.access_model import (
     StaffUserCreateRequest,
     StaffUserUpdateRequest,
 )
+from app.models.verification_model import require_strong_password
+from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.time import now_ist_iso
 
@@ -135,13 +137,25 @@ def is_platform_admin(user: Any) -> bool:
     return getattr(user, "role", None) in ("admin", "super_admin")
 
 
+def auth_service_role(role: str, custom_role_id: str | None) -> dict[str, Any]:
+    """``role`` (and ``custom_role_id``, which the auth service takes only with custom)."""
+    if role == "custom":
+        return {"role": "custom", "custom_role_id": custom_role_id}
+    return {"role": role}
+
+
 class AccessService:
     """Roles live in the ``roles`` collection. Built-in Admin is assignable."""
 
     collection = "roles"
 
-    def __init__(self, firebase: FirebaseService | None = None):
+    def __init__(
+        self,
+        firebase: FirebaseService | None = None,
+        auth_service: AuthServiceClient | None = None,
+    ):
         self.firebase = firebase or FirebaseService()
+        self.auth_service = auth_service or AuthServiceClient()
 
     def list_permissions(self) -> list[dict[str, str]]:
         return [dict(item) for item in ASSIGNABLE_PERMISSIONS]
@@ -242,6 +256,7 @@ class AccessService:
             "updated_at": now,
         }
         self.firebase.set_document(self.collection, role_id, document)
+        self.auth_service.push_role(role_id, name, permissions)
         return self._role_item(role_id, document)
 
     def update_role(self, role_id: str, request: RoleUpdateRequest) -> dict[str, Any]:
@@ -276,6 +291,10 @@ class AccessService:
         updated = self.firebase.get_document(self.collection, new_id)
         if not updated:
             raise NotFoundError("Role not found", code="ROLE_NOT_FOUND")
+        name = str(updated.get("name") or "")
+        if new_id != role_id:
+            self.auth_service.rename_role(role_id, new_id, name)
+        self.auth_service.push_role(new_id, name, list(updated.get("permissions") or []))
         return self._role_item(new_id, updated)
 
     def delete_role(self, role_id: str) -> bool:
@@ -291,10 +310,24 @@ class AccessService:
                     code="ROLE_IN_USE",
                 )
         self.firebase.delete_document(self.collection, role_id)
+        self.auth_service.remove_role(role_id)
         return True
+
+    def roles_for_sync(self) -> list[dict[str, Any]]:
+        """Custom roles for ``POST /internal/roles/sync``. Built-in roles are left out."""
+        return [
+            {
+                "id": item["id"],
+                "name": str(item.get("name") or ""),
+                "permissions": list(item.get("permissions") or []),
+            }
+            for item in self._documents()
+            if item.get("id") and not item.get("built_in")
+        ]
 
     def create_staff_user(self, request: StaffUserCreateRequest, created_by: str) -> dict[str, Any]:
         """Create a Firebase login and attach Admin or a custom role."""
+        require_strong_password(request.password)
         role_id = request.role_id.strip()
         role = self.firebase.get_document(self.collection, role_id)
         profile_role, custom_role_id = self._assignment_for_role(role_id)
@@ -328,6 +361,23 @@ class AccessService:
         try:
             self.firebase.set_document("users", user_id, document)
         except Exception:
+            self.firebase.delete_user(user_id)
+            raise
+        try:
+            # The password is only known now, so this one must go through.
+            self.auth_service.create_user(
+                {
+                    "legacy_uid": user_id,
+                    "email": email,
+                    "first_name": document["first_name"],
+                    "last_name": document["last_name"],
+                    **auth_service_role(profile_role, custom_role_id),
+                    "profile_completed": False,
+                    "password": request.password,
+                }
+            )
+        except AuthServiceCallError:
+            self.firebase.delete_document("users", user_id)
             self.firebase.delete_user(user_id)
             raise
         logger.info("Super admin %s created staff user %s as %s", created_by, email, profile_role)
@@ -375,6 +425,10 @@ class AccessService:
 
         self.firebase.update_document("users", user_id, update)
         self.firebase.update_display_name(user_id, display_name)
+        pushed: dict[str, Any] = {"first_name": first_name, "last_name": last_name}
+        if "role" in update:
+            pushed.update(auth_service_role(update["role"], update["custom_role_id"]))
+        self.auth_service.try_update_user(user_id, pushed)
         updated = self.firebase.get_document("users", user_id) or {**existing, **update}
         logger.info("Updated staff user %s", user_id)
         return self._staff_user_item(user_id, updated, self._role_names())
@@ -394,6 +448,9 @@ class AccessService:
                 "A Super Admin account cannot be deleted",
                 code="SUPER_ADMIN_DELETE_LOCKED",
             )
+        if self.auth_service.enabled or existing.get("auth_source") == "auth_service":
+            # First, so a failure leaves the account in both places.
+            self.auth_service.delete_user(user_id)
         self.firebase.delete_user(user_id)
         self.firebase.delete_document("users", user_id)
         logger.info("Super admin %s deleted staff user %s", deleted_by, user_id)

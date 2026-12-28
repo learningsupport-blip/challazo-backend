@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 _E164 = re.compile(r"^\+[1-9]\d{7,14}$")
 
@@ -32,3 +33,19 @@ def normalize_e164(value: str) -> str:
     if not _E164.match(digits):
         raise ValueError("Mobile number must be a valid E.164 number")
     return digits
+
+
+def ten_digit_mobile(value: str | None) -> str:
+    """``+919876543210`` -> ``9876543210``: the form challazo-auth-service stores."""
+    raw = re.sub(r"[\s-]", "", value or "")
+    if raw.startswith("+91"):
+        raw = raw[3:]
+    return raw
+
+
+def stored_mobile(user: dict[str, Any]) -> str:
+    """
+    The mobile on a ``users`` doc. ``mobile_no``, or ``mobile_number`` on
+    docs the auth service mirror wrote before it used ``mobile_no``.
+    """
+    return str(user.get("mobile_no") or user.get("mobile_number") or "").strip()

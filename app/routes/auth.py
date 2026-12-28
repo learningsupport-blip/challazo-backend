@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from app.middleware.auth_middleware import get_current_user
-from app.exceptions import AppError
+from app.exceptions import AppError, NotFoundError, http_exception_from_app_error
 from app.dependencies import (
     get_access_service,
     get_app_settings_service,
@@ -20,6 +20,7 @@ from app.dependencies import (
     get_verification_service,
 )
 from app.services.access_service import AccessService
+from app.services.auth_service_client import AuthServiceCallError
 from app.models.settings_model import PublicRegistrationConfigResponse
 from app.models.user_model import (
     ChangePasswordRequest,
@@ -53,6 +54,7 @@ from app.models.verification_model import (
     StudentProfileStartResponse,
     VerificationOkResponse,
     VerifyPhoneTokenRequest,
+    require_strong_password,
 )
 from app.services.app_settings_service import AppSettingsService, verification_due_for
 from app.services.firebase import FirebaseService
@@ -116,12 +118,23 @@ async def complete_staff_profile(
     current_user: CurrentUser = Depends(get_current_user),
     verification: VerificationService = Depends(get_verification_service),
 ) -> StaffProfileCompleteResponse:
-    """Save employee ID after email and mobile are both verified."""
-    completed = await run_sync(
-        verification.complete_staff_profile,
-        current_user.user_id,
-        payload,
-    )
+    """
+    Save employee ID after email and mobile are both verified.
+
+    Works for staff from Firebase and from the auth service. The auth service
+    gets the profile first (a user it doesn't have is skipped); if it refuses,
+    nothing is saved: 409 ``PHONE_TAKEN`` / ``EMPLOYEE_ID_TAKEN`` when another
+    account there has the number or ID, else 502 ``AUTH_SERVICE_SYNC_FAILED`` /
+    ``AUTH_SERVICE_UNAVAILABLE`` or 504 ``AUTH_SERVICE_TIMEOUT``.
+    """
+    try:
+        completed = await run_sync(
+            verification.complete_staff_profile,
+            current_user.user_id,
+            payload,
+        )
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return StaffProfileCompleteResponse(**completed)
 
 
@@ -406,9 +419,13 @@ async def forgot_password_reset(
     Set a new password after email OTP and Firebase Phone Auth succeed.
 
     Does not issue session cookies — the user must log in. Existing Firebase
-    refresh tokens are revoked when the password is updated.
+    refresh tokens are revoked when the password is updated. The auth service
+    gets the new password first; if it refuses, nothing changes (502/504).
     """
-    result = await run_sync(verification.reset_password, payload)
+    try:
+        result = await run_sync(verification.reset_password, payload)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     response = JSONResponse(content=ForgotPasswordResetResponse(**result).model_dump())
     clear_session_cookies(response)
     return response
@@ -455,6 +472,9 @@ async def login(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found in database",
             )
+        if user_data.get("auth_source") == "auth_service":
+            # The account lives in the auth service: sign in through /auth-v2.
+            raise NotFoundError("No account found with this email", code="ACCOUNT_NOT_FOUND")
 
         id_token = await run_sync(
             firebase.sign_in_get_id_token,
@@ -573,6 +593,7 @@ async def change_password(
     request: ChangePasswordRequest,
     current_user: CurrentUser = Depends(get_current_user),
     firebase: FirebaseService = Depends(get_firebase),
+    user_service: UserService = Depends(get_user_service),
 ) -> JSONResponse:
     """
     Change the authenticated user's password.
@@ -584,7 +605,13 @@ async def change_password(
     ``current_password`` is required when ``REQUIRE_CURRENT_PASSWORD_ON_CHANGE``
     is enabled (default true). It is verified before the password is updated.
     On success session cookies are cleared so the user must sign in again.
+
+    The auth service gets the new password before Firebase (a user it doesn't
+    have is skipped). If it refuses, nothing changes: 502
+    ``AUTH_SERVICE_SYNC_FAILED`` / ``AUTH_SERVICE_UNAVAILABLE`` or 504
+    ``AUTH_SERVICE_TIMEOUT``.
     """
+    require_strong_password(request.new_password)
     must_verify = require_current_password_on_change() or bool(request.current_password)
     if require_current_password_on_change() and not request.current_password:
         raise HTTPException(
@@ -617,6 +644,15 @@ async def change_password(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Current password is incorrect",
             )
+
+    try:
+        await run_sync(
+            user_service.auth_service.set_password,
+            current_user.user_id,
+            request.new_password,
+        )
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
 
     try:
         await run_sync(

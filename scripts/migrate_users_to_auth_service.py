@@ -9,8 +9,8 @@ Run from the repo root:
 
 Without --apply it is a dry run: it prints a summary and writes the CSV report,
 and sends nothing. With --apply it first sends the catalog (products,
-universities, batches), then the users in batches of 500, to AUTH_SERVICE_URL
-with AUTH_SERVICE_INTERNAL_SECRET.
+universities, batches), then the custom staff roles, then the users in batches
+of 500, to AUTH_SERVICE_URL with AUTH_SERVICE_INTERNAL_SECRET.
 
 Password hashes are never printed or written to the report. See
 app/utils/auth_service_user_migration.py for the rules.
@@ -93,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Dry run: nothing was sent. Run again with --apply to import.")
         return 0
 
+    from app.services.access_service import AccessService
     from app.services.auth_service_client import AuthServiceClient
     from app.services.product_service import ProductService
     from app.services.university_service import UniversityService
@@ -104,8 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         "universities": universities.list_universities(),
         "batches": universities.list_batches(),
     }
+    roles = AccessService(firebase=firebase, auth_service=client).roles_for_sync()
     try:
-        results = apply_plan(plan, client, catalog)
+        results = apply_plan(plan, client, catalog, roles)
     except MigrationError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -114,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Catalog sent: {len(catalog['products'])} products, "
         f"{len(catalog['universities'])} universities, {len(catalog['batches'])} batches"
     )
+    print(f"Roles sent: {len(roles)}")
     print(f"Sent {len(plan.users)} users in {len(results)} batches. The auth service reports:")
     print(format_import_results(results))
     return 0

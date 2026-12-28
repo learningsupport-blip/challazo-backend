@@ -27,6 +27,10 @@ INTERNAL_SECRET_HEADER = "X-Internal-Secret"
 FORWARD_TIMEOUT = (3.05, 15)
 INTERNAL_TIMEOUT = (3.05, 5)
 CATALOG_SYNC_TIMEOUT = (3.05, 30)
+USER_IMPORT_TIMEOUT = (3.05, 60)
+
+# Most users POST /internal/users/import takes in one request.
+USER_IMPORT_BATCH_SIZE = 500
 
 CATALOG_KINDS = ("products", "universities", "batches")
 
@@ -107,7 +111,7 @@ class AuthServiceClient:
         return jwks
 
     def fetch_user(self, user_id: str) -> dict[str, Any] | None:
-        """``GET /internal/users/{id}``. None when the auth service does not know the id."""
+        """``GET /internal/users/{id}`` (auth service id or legacy_uid). None when unknown."""
         try:
             response = self.session.get(
                 f"{auth_service_url()}/internal/users/{user_id}",
@@ -174,6 +178,35 @@ class AuthServiceClient:
             code="AUTH_SERVICE_DELETE_FAILED",
             status_code=502,
         )
+
+    def import_users(self, users: list[dict[str, Any]]) -> dict[str, Any]:
+        """``POST /internal/users/import`` with ``{"users": [...]}``.
+
+        The body holds Firebase password hashes, so it is never logged and
+        never put in an error. Raises InfrastructureError when the call fails.
+        """
+        if len(users) > USER_IMPORT_BATCH_SIZE:
+            raise ValueError(f"At most {USER_IMPORT_BATCH_SIZE} users per import request")
+        try:
+            response = self.session.request(
+                "POST",
+                f"{auth_service_url()}/internal/users/import",
+                data=_to_json({"users": users}),
+                headers={**self._internal_headers(), "Content-Type": "application/json"},
+                timeout=USER_IMPORT_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise InfrastructureError(f"Auth service is unreachable: {type(exc).__name__}") from exc
+        if response.status_code >= 300:
+            code = _error_code(response)
+            raise InfrastructureError(
+                f"User import failed with {response.status_code} {code}".strip()
+            )
+        try:
+            result = response.json()
+        except ValueError:
+            return {}
+        return result if isinstance(result, dict) else {}
 
     # ----- catalog ---------------------------------------------------------
 

@@ -441,9 +441,11 @@ class UserService:
         Also drops their round enrollments and takes them off team rosters so
         the seat is free. Submissions already made stay on the hackathon.
 
-        A student who signed up through the auth service is deleted there
-        first. If that fails, AuthServiceCallError is raised and nothing here
-        is touched.
+        When the auth service is set up, the student is deleted there first,
+        by the same id (the ``legacy_uid`` of a migrated user). Not being in
+        the auth service is fine. Any other failure raises AuthServiceCallError
+        and nothing here is touched, as does a student who signed up through
+        the auth service while it is not set up.
         """
         user = self.get_user(user_id)
         if not user:
@@ -453,7 +455,7 @@ class UserService:
                 "Only a student can be deleted from Student Management",
                 code="NOT_A_STUDENT",
             )
-        if user.get("auth_source") == "auth_service":
+        if self.auth_service.enabled or user.get("auth_source") == "auth_service":
             self.auth_service.delete_user(user_id)
         self._detach_student(user_id)
         self.delete_user(user_id)

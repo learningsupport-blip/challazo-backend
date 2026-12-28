@@ -36,6 +36,9 @@ Tests live in `tests/` (pytest, with in-memory fake Firebase classes per suite; 
 ```bash
 # Signup V2 data migration (dry run; add --apply to write)
 python scripts/migrate_signup_v2.py --env-file .env.development.local
+
+# Copy Firebase users to the auth service (dry run; add --apply to send)
+python scripts/migrate_users_to_auth_service.py users.json --env-file .env.development.local
 ```
 
 ## Architecture

@@ -6,6 +6,12 @@ from app.exceptions import ConflictError, NotFoundError
 from app.services.user_service import UserService
 
 
+@pytest.fixture(autouse=True)
+def _no_auth_service(monkeypatch):
+    # These cover the Firebase-only delete; the auth service is off.
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+
+
 class FakeFirebase:
     def __init__(self) -> None:
         self.store: dict[tuple[str, str], dict] = {}

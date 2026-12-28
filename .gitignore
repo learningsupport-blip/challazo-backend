@@ -45,6 +45,9 @@ venv.bak/
 .env.local
 .env.*.local
 firebase-config.json
+# Auth service user migration: report (emails) and the Firebase export (password hashes)
+auth_service_migration_report.csv
+users.json
 
 # Testing
 .pytest_cache/

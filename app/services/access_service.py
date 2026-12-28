@@ -13,6 +13,7 @@ from app.models.access_model import (
     StaffUserCreateRequest,
     StaffUserUpdateRequest,
 )
+from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.time import now_ist_iso
 
@@ -140,8 +141,13 @@ class AccessService:
 
     collection = "roles"
 
-    def __init__(self, firebase: FirebaseService | None = None):
+    def __init__(
+        self,
+        firebase: FirebaseService | None = None,
+        auth_service: AuthServiceClient | None = None,
+    ):
         self.firebase = firebase or FirebaseService()
+        self.auth_service = auth_service or AuthServiceClient()
 
     def list_permissions(self) -> list[dict[str, str]]:
         return [dict(item) for item in ASSIGNABLE_PERMISSIONS]
@@ -242,6 +248,7 @@ class AccessService:
             "updated_at": now,
         }
         self.firebase.set_document(self.collection, role_id, document)
+        self.auth_service.push_role(role_id, name, permissions)
         return self._role_item(role_id, document)
 
     def update_role(self, role_id: str, request: RoleUpdateRequest) -> dict[str, Any]:
@@ -276,6 +283,10 @@ class AccessService:
         updated = self.firebase.get_document(self.collection, new_id)
         if not updated:
             raise NotFoundError("Role not found", code="ROLE_NOT_FOUND")
+        name = str(updated.get("name") or "")
+        if new_id != role_id:
+            self.auth_service.rename_role(role_id, new_id, name)
+        self.auth_service.push_role(new_id, name, list(updated.get("permissions") or []))
         return self._role_item(new_id, updated)
 
     def delete_role(self, role_id: str) -> bool:
@@ -291,7 +302,20 @@ class AccessService:
                     code="ROLE_IN_USE",
                 )
         self.firebase.delete_document(self.collection, role_id)
+        self.auth_service.remove_role(role_id)
         return True
+
+    def roles_for_sync(self) -> list[dict[str, Any]]:
+        """Custom roles for ``POST /internal/roles/sync``. Built-in roles are left out."""
+        return [
+            {
+                "id": item["id"],
+                "name": str(item.get("name") or ""),
+                "permissions": list(item.get("permissions") or []),
+            }
+            for item in self._documents()
+            if item.get("id") and not item.get("built_in")
+        ]
 
     def create_staff_user(self, request: StaffUserCreateRequest, created_by: str) -> dict[str, Any]:
         """Create a Firebase login and attach Admin or a custom role."""

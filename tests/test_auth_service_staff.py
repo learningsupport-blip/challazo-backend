@@ -9,9 +9,57 @@ import pytest
 import requests
 
 from app.exceptions import InfrastructureError
+from app.models.access_model import RoleCreateRequest, RoleUpdateRequest
+from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
+from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
+
+
+class RecordingClient(AuthServiceClient):
+    """Records what would be sent. ``error`` makes the required calls fail."""
+
+    def __init__(self, error: Exception | None = None):
+        super().__init__(session=MagicMock())
+        self.calls: list[tuple] = []
+        self.error = error
+
+    def _fail(self):
+        if self.error:
+            raise self.error
+
+    def create_user(self, user):
+        self.calls.append(("create_user", user))
+        self._fail()
+
+    def update_user(self, user_id, fields):
+        self.calls.append(("update_user", user_id, fields))
+        self._fail()
+
+    def try_update_user(self, user_id, fields):
+        self.calls.append(("try_update_user", user_id, fields))
+
+    def set_password(self, user_id, password):
+        self.calls.append(("set_password", user_id, password))
+        self._fail()
+
+    def delete_user(self, user_id):
+        self.calls.append(("delete_user", user_id))
+        self._fail()
+
+    def push_role(self, role_id, name, permissions):
+        self.calls.append(("push_role", role_id, name, permissions))
+
+    def rename_role(self, role_id, new_id, name):
+        self.calls.append(("rename_role", role_id, new_id, name))
+
+    def remove_role(self, role_id):
+        self.calls.append(("remove_role", role_id))
+
+
+def _down():
+    return AuthServiceCallError("down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502)
 
 
 @pytest.fixture(autouse=True)
@@ -173,3 +221,47 @@ def test_nothing_is_sent_without_url(monkeypatch):
     client.rename_role("r", "s", "S")
     client.remove_role("r")
     session.request.assert_not_called()
+
+
+# ----- roles -----------------------------------------------------------------
+
+
+def test_role_create_update_rename_delete_are_pushed():
+    firebase = FakeFirebase()
+    client = RecordingClient()
+    service = AccessService(firebase=firebase, auth_service=client)
+
+    service.create_role(RoleCreateRequest(name="Campus Team", permissions=["overview"]), "super-1")
+    service.update_role("campus-team", RoleUpdateRequest(permissions=["overview", "themes"]))
+    service.update_role("campus-team", RoleUpdateRequest(name="Campus Crew"))
+    service.delete_role("campus-crew")
+
+    assert client.calls == [
+        ("push_role", "campus-team", "Campus Team", ["overview"]),
+        ("push_role", "campus-team", "Campus Team", ["overview", "themes"]),
+        ("rename_role", "campus-team", "campus-crew", "Campus Crew"),
+        ("push_role", "campus-crew", "Campus Crew", ["overview", "themes"]),
+        ("remove_role", "campus-crew"),
+    ]
+    assert firebase.get_document("roles", "campus-crew") is None
+
+
+def test_role_is_saved_even_when_the_push_fails():
+    firebase = FakeFirebase()
+    client = AuthServiceClient(session=_session(requests.ConnectionError()))
+    service = AccessService(firebase=firebase, auth_service=client)
+
+    service.create_role(RoleCreateRequest(name="Campus Team", permissions=["overview"]), "super-1")
+
+    assert firebase.get_document("roles", "campus-team")["permissions"] == ["overview"]
+
+
+def test_roles_for_sync_leaves_out_built_in_roles():
+    firebase = FakeFirebase()
+    service = AccessService(firebase=firebase, auth_service=RecordingClient())
+    service.seed_builtin_admin_role()
+    service.create_role(RoleCreateRequest(name="Campus Team", permissions=["overview"]), "super-1")
+
+    assert service.roles_for_sync() == [
+        {"id": "campus-team", "name": "Campus Team", "permissions": ["overview"]}
+    ]

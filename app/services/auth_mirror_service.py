@@ -1,9 +1,10 @@
 """
 Firestore copy of auth service users.
 
-The rest of the backend reads ``users/{id}``, so an auth service student gets
-a document there with the same id and ``auth_source = "auth_service"``.
-Students only for now.
+The rest of the backend reads ``users/{id}``, so an auth service user gets a
+document there with the same id and ``auth_source = "auth_service"``.
+Students follow the auth service. For staff (any other role) Firestore owns
+the doc: it is filled once, when it is created.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import logging
 import time
 from typing import Any
 
-from app.exceptions import ConflictError, ForbiddenError, NotFoundError
+from app.exceptions import ConflictError, NotFoundError
 from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.phone import ten_digit_mobile
@@ -69,11 +70,6 @@ class AuthMirrorService:
         """The mirror for a verified access token, refreshed when it is missing or stale."""
         user_id = challazo_user_id(claims)
         auth_id = str(claims.get("sub") or "")
-        if claims.get("role") != "student":
-            raise ForbiddenError(
-                "Only student accounts can use the auth service for now",
-                code="AUTH_SERVICE_STUDENTS_ONLY",
-            )
         existing = self.firebase.get_document(USERS, user_id)
         if existing and existing.get("auth_source") != AUTH_SOURCE:
             # A Firebase account already owns this id. Never overwrite it.
@@ -88,10 +84,7 @@ class AuthMirrorService:
             raise NotFoundError("User not found in database")
         saved = self.save(remote, existing=existing, user_id=user_id)
         if saved is None:
-            raise ForbiddenError(
-                "Only student accounts can use the auth service for now",
-                code="AUTH_SERVICE_STUDENTS_ONLY",
-            )
+            raise NotFoundError("User not found in database")
         return saved
 
     def sync_user(self, auth_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:

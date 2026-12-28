@@ -20,7 +20,7 @@ from app.dependencies import (
     get_university_service,
     get_user_service,
 )
-from app.exceptions import AppError, ForbiddenError, InfrastructureError
+from app.exceptions import AppError, InfrastructureError
 from app.main import app
 from app.middleware import auth_middleware
 from app.middleware.auth_middleware import get_super_admin_user
@@ -366,15 +366,17 @@ def test_mirror_failure_does_not_fail_login():
     assert response.status_code == 200
 
 
+STAFF_ID = "0b6f8c6e-0000-4000-8000-000000000009"
+
+
+@pytest.mark.parametrize("role", ["super_admin", "admin", "custom", "evaluator"])
 @pytest.mark.parametrize("path", ["login", "register/complete", "refresh"])
-def test_non_student_token_gets_no_session(path):
-    access_token = _token(_rsa_key(), role="super_admin")
+def test_staff_token_gets_a_session(path, role):
+    access_token = _token(_rsa_key(), sub=STAFF_ID, role=role)
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
         status_code=200,
-        body=json.dumps(
-            {"user_id": STUDENT_ID, "role": "super_admin", "access_token": access_token}
-        ).encode(),
+        body=json.dumps({"user_id": STAFF_ID, "role": role, "access_token": access_token}).encode(),
         content_type="application/json",
         set_cookies=["refresh_token=staff-refresh; Path=/auth; Max-Age=604800; HttpOnly"],
     )
@@ -382,69 +384,34 @@ def test_non_student_token_gets_no_session(path):
 
     response = _proxy_client(fake, mirror).post(f"/auth-v2/{path}", json={})
 
-    assert response.status_code == 403
-    assert response.json() == {
-        "detail": {
-            "code": "AUTH_SERVICE_STUDENTS_ONLY",
-            "message": "This account can't sign in to Challazo yet.",
-        }
-    }
-    assert access_token not in response.text
-    _assert_only_cleared_cookies(response)
-    mirror.save.assert_not_called()
-    mirror.sync_user.assert_not_called()
-    # The session the auth service just opened is logged out there.
-    logout = fake.forwarded[1]
-    assert (logout["method"], logout["path"]) == ("POST", "/auth/logout")
-    assert logout["headers"] == {"Cookie": "refresh_token=staff-refresh"}
+    assert response.status_code == 200
+    assert response.json()["access_token"] == access_token
+    cookies = _set_cookies(response)
+    assert cookies["access_token"].value == access_token
+    assert cookies["refresh_token"].value == "staff-refresh"
+    # Only the request is forwarded: no logout of the new session.
+    assert [call["path"] for call in fake.forwarded] == [f"/auth/{path}"]
+    if path == "refresh":
+        mirror.sync_user.assert_not_called()
+    else:
+        mirror.sync_user.assert_called_once_with(STAFF_ID, user_id=STAFF_ID)
 
 
-def test_refused_session_logout_uses_browser_cookie_and_failure_keeps_403():
-    fake = FakeAuthClient()
-    reply = ForwardedResponse(
-        status_code=200,
-        body=json.dumps({"access_token": _token(_rsa_key(), role="admin")}).encode(),
-        content_type="application/json",
-    )
-    calls = []
-
-    def forward(method, path, *, params=None, body=None, headers=None):
-        calls.append((method, path, headers))
-        if path == "/auth/logout":
-            raise requests.ConnectionError("down")
-        return reply
-
-    fake.forward = forward
-    client = _proxy_client(fake)
-    client.cookies.set("refresh_token", "browser-refresh")
-
-    response = client.post("/auth-v2/refresh")
-
-    assert response.status_code == 403
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_STUDENTS_ONLY"
-    assert calls[1] == ("POST", "/auth/logout", {"Cookie": "refresh_token=browser-refresh"})
-
-
-def test_unreadable_token_gets_no_session():
+def test_pending_evaluator_login_is_refused_by_the_auth_service():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
-        status_code=200, body=b'{"access_token": "not-a-jwt"}', content_type="application/json"
+        status_code=403,
+        body=b'{"detail":{"code":"EVALUATOR_PENDING","message":"Pending admin approval"}}',
+        content_type="application/json",
     )
-    response = _proxy_client(fake).post("/auth-v2/login", json={})
+    mirror = MagicMock()
+
+    response = _proxy_client(fake, mirror).post("/auth-v2/login", json={})
+
     assert response.status_code == 403
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_STUDENTS_ONLY"
-    _assert_only_cleared_cookies(response)
-
-
-def _assert_only_cleared_cookies(response):
-    """No session and no refresh token: every Set-Cookie is a clear."""
-    names = set()
-    for header in response.headers.get_list("set-cookie"):
-        for name, morsel in SimpleCookie(header).items():
-            names.add(name)
-            assert morsel["max-age"] == "0", name
-            assert morsel.value in ("", '""'), name
-    assert names == {"access_token", "csrf_token", "refresh_token"}
+    assert response.json()["detail"]["code"] == "EVALUATOR_PENDING"
+    assert "access_token" not in _set_cookies(response)
+    mirror.sync_user.assert_not_called()
 
 
 def test_forward_logout_clears_session_cookies():
@@ -656,12 +623,123 @@ def test_auth_service_token_builds_current_user_from_internal_api():
     assert fake.user_calls == [STUDENT_ID]
 
 
-def test_auth_service_token_for_staff_is_refused():
+def _remote_staff(**overrides):
+    user = {
+        "id": STAFF_ID,
+        "legacy_uid": None,
+        "first_name": "Sita",
+        "last_name": "Rao",
+        "email": "sita@example.com",
+        "role": "admin",
+        "custom_role_id": None,
+        "employee_id": None,
+        "mobile_number": None,
+        "profile_completed": False,
+        "email_verified": False,
+        "phone_verified": False,
+        "is_active": True,
+    }
+    user.update(overrides)
+    return user
+
+
+def _staff_token(key, role, **claims):
+    # Staff tokens carry no catalog ids.
+    return _token(
+        key,
+        sub=STAFF_ID,
+        role=role,
+        product_id=None,
+        product_category=None,
+        university_id=None,
+        batch_id=None,
+        **claims,
+    )
+
+
+def test_admin_from_the_auth_service_must_finish_the_profile():
     key = _rsa_key()
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: _remote_staff()})
+
+    user = _authenticate(_staff_token(key, "admin", profile_completed=False), firebase, fake)
+
+    assert (user.user_id, user.role, user.email) == (STAFF_ID, "admin", "sita@example.com")
+    assert user.profile_completed is False
+    assert "overview" in user.permissions
+    assert firebase.get_document("users", STAFF_ID)["auth_source"] == "auth_service"
+    # The first-login profile stays on the backend routes.
+    with pytest.raises(HTTPException) as exc:
+        auth_middleware._enforce_profile_ready(user, "/admin/overview")
+    assert exc.value.detail["code"] == "PROFILE_INCOMPLETE"
+    auth_middleware._enforce_profile_ready(user, "/auth/profile/complete")
+
+
+def test_custom_role_permissions_come_from_firestore_not_the_token():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "roles", "campus-team", {"name": "Campus Team", "permissions": ["themes"]}
+    )
+    remote = _remote_staff(role="custom", custom_role_id="campus-team", profile_completed=True)
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: remote})
+
+    user = _authenticate(_staff_token(key, "custom", permissions=["overview"]), firebase, fake)
+
+    assert (user.role, user.custom_role_id) == ("custom", "campus-team")
+    assert user.permissions == ["themes"]
+
+    # Firestore changes the role; a later token with the old role doesn't undo it.
+    firebase.update_document("users", STAFF_ID, {"role": "admin", "custom_role_id": None})
+    user = _authenticate(_staff_token(key, "custom"), firebase, fake)
+    assert user.role == "admin"
+    assert fake.user_calls == [STAFF_ID]
+
+
+def test_pending_evaluator_token_is_kept_out_of_evaluator_screens():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    remote = _remote_staff(role="evaluator", approval_status="pending", profile_completed=True)
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: remote})
+
+    user = _authenticate(_staff_token(key, "evaluator"), firebase, fake)
+
+    assert (user.role, user.approval_status) == ("evaluator", "pending")
+    with pytest.raises(HTTPException) as exc:
+        auth_middleware.get_active_user(user)
+    assert exc.value.status_code == 403
+
+    # Approved in Challazo: Firestore decides, no new fetch.
+    firebase.update_document("users", STAFF_ID, {"approval_status": "approved"})
+    user = _authenticate(_staff_token(key, "evaluator"), firebase, fake)
+    assert auth_middleware.get_active_user(user).approval_status == "approved"
+
+
+def test_migrated_super_admin_keeps_their_firebase_profile():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    profile = {"email": "boss@example.com", "name": "Boss", "role": "super_admin"}
+    firebase.set_document("users", "fb-super", profile)
     fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
-    with pytest.raises(ForbiddenError) as exc:
-        _authenticate(_token(key, role="admin"), FakeFirebase(), fake)
-    assert exc.value.code == "AUTH_SERVICE_STUDENTS_ONLY"
+
+    user = _authenticate(_staff_token(key, "super_admin", legacy_uid="fb-super"), firebase, fake)
+
+    assert (user.user_id, user.role) == ("fb-super", "super_admin")
+    assert firebase.get_document("users", "fb-super") == profile
+    assert fake.user_calls == []
+
+
+def test_staff_token_with_a_firebase_accounts_email_is_not_linked():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    firebase.set_document("users", "fb-admin", {"email": "sita@example.com", "role": "admin"})
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: _remote_staff()})
+
+    with pytest.raises(AppError) as exc:
+        _authenticate(_staff_token(key, "admin"), firebase, fake)
+
+    assert (exc.value.status_code, exc.value.code) == (409, "AUTH_SERVICE_NOT_LINKED")
+    assert firebase.get_document("users", STAFF_ID) is None
 
 
 def test_invalid_auth_service_token_is_401():

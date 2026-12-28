@@ -15,7 +15,7 @@ Super Admin access control.
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_access_service
-from app.exceptions import AppError
+from app.exceptions import AppError, http_exception_from_app_error
 from app.middleware.auth_middleware import get_super_admin_user
 from app.models.access_model import (
     PermissionOption,
@@ -28,6 +28,7 @@ from app.models.access_model import (
 )
 from app.models.user_model import CurrentUser
 from app.services.access_service import AccessService
+from app.services.auth_service_client import AuthServiceCallError
 from app.utils.async_io import run_sync
 
 
@@ -120,10 +121,13 @@ async def create_staff_user(
     Create an email-and-password login and assign a role.
 
     ``role_id`` of ``admin`` gets the current admin screens. A custom role id
-    gets only that role's permissions.
+    gets only that role's permissions. With the auth service on, the account
+    is created there too; if that fails nothing is kept (502/504).
     """
     try:
         created = await run_sync(service.create_staff_user, request, super_admin.user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     except AppError:
         raise
     return StaffUserResponse(**created)
@@ -158,9 +162,13 @@ async def delete_staff_user(
     """
     Remove an Admin or custom-role login from Firestore and Firebase Auth.
 
-    A Super Admin account cannot be deleted.
+    A Super Admin account cannot be deleted. With the auth service on, the
+    account is deleted there first; if that fails nothing is deleted (502/504).
     """
-    deleted = await run_sync(service.delete_staff_user, user_id, super_admin.user_id)
+    try:
+        deleted = await run_sync(service.delete_staff_user, user_id, super_admin.user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return {"message": "User deleted successfully"}

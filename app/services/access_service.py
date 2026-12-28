@@ -136,6 +136,13 @@ def is_platform_admin(user: Any) -> bool:
     return getattr(user, "role", None) in ("admin", "super_admin")
 
 
+def auth_service_role(role: str, custom_role_id: str | None) -> dict[str, Any]:
+    """``role`` (and ``custom_role_id``, which the auth service takes only with custom)."""
+    if role == "custom":
+        return {"role": "custom", "custom_role_id": custom_role_id}
+    return {"role": role}
+
+
 class AccessService:
     """Roles live in the ``roles`` collection. Built-in Admin is assignable."""
 
@@ -354,6 +361,23 @@ class AccessService:
         except Exception:
             self.firebase.delete_user(user_id)
             raise
+        try:
+            # The password is only known now, so this one must go through.
+            self.auth_service.create_user(
+                {
+                    "legacy_uid": user_id,
+                    "email": email,
+                    "first_name": document["first_name"],
+                    "last_name": document["last_name"],
+                    **auth_service_role(profile_role, custom_role_id),
+                    "profile_completed": False,
+                    "password": request.password,
+                }
+            )
+        except AuthServiceCallError:
+            self.firebase.delete_document("users", user_id)
+            self.firebase.delete_user(user_id)
+            raise
         logger.info("Super admin %s created staff user %s as %s", created_by, email, profile_role)
         return self._staff_user_item(user_id, document, {role_id: role.get("name")})
 
@@ -399,6 +423,10 @@ class AccessService:
 
         self.firebase.update_document("users", user_id, update)
         self.firebase.update_display_name(user_id, display_name)
+        pushed: dict[str, Any] = {"first_name": first_name, "last_name": last_name}
+        if "role" in update:
+            pushed.update(auth_service_role(update["role"], update["custom_role_id"]))
+        self.auth_service.try_update_user(user_id, pushed)
         updated = self.firebase.get_document("users", user_id) or {**existing, **update}
         logger.info("Updated staff user %s", user_id)
         return self._staff_user_item(user_id, updated, self._role_names())
@@ -418,6 +446,9 @@ class AccessService:
                 "A Super Admin account cannot be deleted",
                 code="SUPER_ADMIN_DELETE_LOCKED",
             )
+        if self.auth_service.enabled or existing.get("auth_source") == "auth_service":
+            # First, so a failure leaves the account in both places.
+            self.auth_service.delete_user(user_id)
         self.firebase.delete_user(user_id)
         self.firebase.delete_document("users", user_id)
         logger.info("Super admin %s deleted staff user %s", deleted_by, user_id)

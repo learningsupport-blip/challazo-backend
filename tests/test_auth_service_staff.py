@@ -7,9 +7,19 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from fastapi.testclient import TestClient
 
+from app.dependencies import get_access_service
 from app.exceptions import InfrastructureError
-from app.models.access_model import RoleCreateRequest, RoleUpdateRequest
+from app.main import app
+from app.middleware.auth_middleware import get_super_admin_user
+from app.models.access_model import (
+    RoleCreateRequest,
+    RoleUpdateRequest,
+    StaffUserCreateRequest,
+    StaffUserUpdateRequest,
+)
+from app.models.user_model import CurrentUser
 from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from tests.signup_v2_fakes import FakeFirebase
@@ -67,6 +77,13 @@ def _auth_env(monkeypatch):
     monkeypatch.setenv("AUTH_SERVICE_URL", AUTH_URL)
     monkeypatch.setenv("AUTH_SERVICE_INTERNAL_SECRET", "test-secret")
     monkeypatch.delenv("AUTH_SERVICE_ISSUER", raising=False)
+    monkeypatch.setenv("COOKIE_SAMESITE", "none")
+    yield
+    app.dependency_overrides.clear()
+
+
+def _super_admin():
+    return CurrentUser(user_id="super-1", email="s@x.com", name="Super", role="super_admin")
 
 
 def _reply(status_code, code=None, body=None):
@@ -265,3 +282,169 @@ def test_roles_for_sync_leaves_out_built_in_roles():
     assert service.roles_for_sync() == [
         {"id": "campus-team", "name": "Campus Team", "permissions": ["overview"]}
     ]
+
+
+# ----- staff users -----------------------------------------------------------
+
+
+class StaffFirebase(FakeFirebase):
+    def update_display_name(self, user_id, name):
+        return True
+
+
+def _staff_service(client=None):
+    firebase = StaffFirebase()
+    service = AccessService(firebase=firebase, auth_service=client or RecordingClient())
+    service.seed_builtin_admin_role()
+    firebase.set_document(
+        "roles",
+        "campus-team",
+        {"name": "Campus Team", "key": "campus-team", "assignable": True, "permissions": []},
+    )
+    return firebase, service
+
+
+def _staff_request(role_id):
+    return StaffUserCreateRequest(
+        first_name="Sita",
+        last_name="Rao",
+        email="Sita@Example.com",
+        password="Str0ng-Passw0rd!",
+        role_id=role_id,
+    )
+
+
+def test_create_custom_staff_creates_auth_service_user():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+
+    service.create_staff_user(_staff_request("campus-team"), "super-1")
+
+    assert client.calls == [
+        (
+            "create_user",
+            {
+                "legacy_uid": "new-student-uid",
+                "email": "sita@example.com",
+                "first_name": "Sita",
+                "last_name": "Rao",
+                "role": "custom",
+                "custom_role_id": "campus-team",
+                "profile_completed": False,
+                "password": "Str0ng-Passw0rd!",
+            },
+        )
+    ]
+    assert firebase.get_document("users", "new-student-uid")["role"] == "custom"
+
+
+def test_create_admin_sends_no_custom_role_id():
+    client = RecordingClient()
+    _, service = _staff_service(client)
+
+    service.create_staff_user(_staff_request("admin"), "super-1")
+
+    sent = client.calls[0][1]
+    assert sent["role"] == "admin"
+    assert "custom_role_id" not in sent
+
+
+def test_failed_auth_service_create_undoes_the_staff_user():
+    firebase, service = _staff_service(RecordingClient(error=_down()))
+
+    with pytest.raises(AuthServiceCallError):
+        service.create_staff_user(_staff_request("campus-team"), "super-1")
+
+    assert firebase.get_document("users", "new-student-uid") is None
+    assert firebase.deleted_users == ["new-student-uid"]
+
+
+def test_staff_update_is_pushed():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "staff-1", {"role": "admin", "email": "a@x.com"})
+
+    service.update_staff_user(
+        "staff-1", StaffUserUpdateRequest(first_name="Sita", last_name="Rao", role_id="campus-team")
+    )
+
+    assert client.calls == [
+        (
+            "try_update_user",
+            "staff-1",
+            {
+                "first_name": "Sita",
+                "last_name": "Rao",
+                "role": "custom",
+                "custom_role_id": "campus-team",
+            },
+        )
+    ]
+
+
+def test_super_admin_update_pushes_only_the_name():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "super-1", {"role": "super_admin", "email": "s@x.com"})
+
+    service.update_staff_user("super-1", StaffUserUpdateRequest(first_name="Super", last_name="A"))
+
+    assert client.calls == [("try_update_user", "super-1", {"first_name": "Super", "last_name": "A"})]
+
+
+def test_staff_update_is_saved_when_the_push_fails():
+    client = AuthServiceClient(session=_session(requests.ConnectionError()))
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "staff-1", {"role": "admin", "email": "a@x.com"})
+
+    service.update_staff_user(
+        "staff-1", StaffUserUpdateRequest(first_name="Sita", last_name="Rao", role_id="campus-team")
+    )
+
+    assert firebase.get_document("users", "staff-1")["custom_role_id"] == "campus-team"
+
+
+def test_staff_delete_goes_to_auth_service_first():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "staff-1", {"role": "custom", "custom_role_id": "campus-team"})
+
+    assert service.delete_staff_user("staff-1", "super-1") is True
+
+    assert client.calls == [("delete_user", "staff-1")]
+    assert firebase.get_document("users", "staff-1") is None
+
+
+def test_failed_auth_service_delete_keeps_the_staff_user():
+    firebase, service = _staff_service(RecordingClient(error=_down()))
+    firebase.set_document("users", "staff-1", {"role": "admin"})
+
+    with pytest.raises(AuthServiceCallError):
+        service.delete_staff_user("staff-1", "super-1")
+
+    assert firebase.get_document("users", "staff-1") is not None
+    assert firebase.deleted_users == []
+
+
+def test_staff_routes_return_the_auth_service_error():
+    firebase, service = _staff_service(RecordingClient(error=_down()))
+    firebase.set_document("users", "staff-1", {"role": "admin"})
+    app.dependency_overrides[get_access_service] = lambda: service
+    app.dependency_overrides[get_super_admin_user] = lambda: _super_admin()
+    client = TestClient(app)
+
+    created = client.post(
+        "/admin/access/users",
+        json={
+            "first_name": "Sita",
+            "last_name": "Rao",
+            "email": "sita@example.com",
+            "password": "Str0ng-Passw0rd!",
+            "role_id": "campus-team",
+        },
+    )
+    deleted = client.delete("/admin/access/users/staff-1")
+
+    for response in (created, deleted):
+        assert response.status_code == 502
+        assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"

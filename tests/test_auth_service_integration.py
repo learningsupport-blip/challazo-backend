@@ -1065,7 +1065,20 @@ def test_failed_auth_service_delete_keeps_the_firestore_copy():
     assert firebase.get_document("hackathon_enrollments", "enr-1") is not None
 
 
-def test_deleting_firebase_student_does_not_call_auth_service():
+def test_deleting_firebase_student_also_deletes_in_auth_service_by_firestore_id():
+    # A migrated student: their Firestore id is the auth service's legacy_uid.
+    firebase = FakeFirebase()
+    _student_with_team(firebase)
+    fake = FakeAuthClient()
+
+    UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
+
+    assert fake.deleted == [STUDENT_ID]
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+
+def test_deleting_firebase_student_without_url_skips_auth_service(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
     firebase = FakeFirebase()
     _student_with_team(firebase)
     fake = FakeAuthClient()
@@ -1074,6 +1087,40 @@ def test_deleting_firebase_student_does_not_call_auth_service():
 
     assert fake.deleted == []
     assert firebase.get_document("users", STUDENT_ID) is None
+
+
+def test_student_not_in_auth_service_is_still_deleted():
+    firebase = FakeFirebase()
+    _student_with_team(firebase)
+    session = MagicMock()
+    session.request.return_value = _error_response(404, "USER_NOT_FOUND")
+
+    UserService(
+        firebase=firebase, auth_service=AuthServiceClient(session=session)
+    ).delete_student_account(STUDENT_ID)
+
+    assert session.request.call_args.args == (
+        "DELETE",
+        f"{AUTH_URL}/internal/users/{STUDENT_ID}",
+    )
+    assert firebase.get_document("users", STUDENT_ID) is None
+    assert firebase.get_document("hackathon_enrollments", "enr-1") is None
+
+
+def test_other_auth_service_error_stops_a_firebase_student_delete():
+    firebase = FakeFirebase()
+    _student_with_team(firebase)
+    session = MagicMock()
+    session.request.return_value = _error_response(400, "BAD_REQUEST")
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        UserService(
+            firebase=firebase, auth_service=AuthServiceClient(session=session)
+        ).delete_student_account(STUDENT_ID)
+
+    assert exc.value.code == "AUTH_SERVICE_DELETE_FAILED"
+    assert firebase.get_document("users", STUDENT_ID) is not None
+    assert firebase.get_document("hackathon_enrollments", "enr-1") is not None
 
 
 def test_delete_student_route_returns_auth_service_error():

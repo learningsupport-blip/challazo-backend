@@ -612,6 +612,46 @@ def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
     firebase.update_user_password.assert_not_called()
 
 
+def _sync_roles_client(session):
+    firebase = FakeFirebase()
+    service = AccessService(firebase=firebase, auth_service=AuthServiceClient(session=session))
+    service.seed_builtin_admin_role()
+    firebase.set_document(
+        "roles",
+        "campus-team",
+        {"name": "Campus Team", "permissions": ["overview"], "assignable": True},
+    )
+    app.dependency_overrides[get_access_service] = lambda: service
+    app.dependency_overrides[get_super_admin_user] = lambda: _super_admin()
+    return TestClient(app)
+
+
+def test_sync_roles_sends_custom_roles():
+    result = {"total": 1, "created": 1, "updated": 0, "skipped": 0, "problems": []}
+    session = _session(_reply(200, body=result))
+
+    response = _sync_roles_client(session).post("/admin/auth-service/sync-roles")
+
+    assert response.status_code == 200
+    assert response.json() == {"message": "Roles sent to the auth service", **result}
+    _, body, _ = _sent(session)
+    assert body == {
+        "roles": [{"id": "campus-team", "name": "Campus Team", "permissions": ["overview"]}]
+    }
+
+
+def test_sync_roles_errors(monkeypatch):
+    client = _sync_roles_client(_session(_reply(500)))
+    response = client.post("/admin/auth-service/sync-roles")
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
+
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    response = client.post("/admin/auth-service/sync-roles")
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
+
+
 def _verified_staff_profile(client):
     service, firebase = staff_profile._service()
     service.user_service.auth_service = client

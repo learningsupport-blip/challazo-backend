@@ -208,6 +208,138 @@ class AuthServiceClient:
             return {}
         return result if isinstance(result, dict) else {}
 
+    # ----- staff and roles -------------------------------------------------
+    # Firestore is written first. Calls that must go through raise
+    # AuthServiceCallError; the push_* / try_* calls only log. Nothing is sent
+    # while AUTH_SERVICE_URL is empty.
+
+    def create_user(self, user: dict[str, Any]) -> None:
+        """``POST /internal/users``. The body may hold a password: never logged."""
+        if self.enabled:
+            self._must("POST", "/internal/users", user)
+
+    def update_user(self, user_id: str, fields: dict[str, Any]) -> None:
+        """``PATCH /internal/users/{id}``. A user the auth service doesn't have is skipped."""
+        if self.enabled:
+            self._must("PATCH", f"/internal/users/{user_id}", fields, missing_ok=True)
+
+    def try_update_user(self, user_id: str, fields: dict[str, Any]) -> None:
+        """Like update_user, but a failure is only logged."""
+        try:
+            self.update_user(user_id, fields)
+        except AuthServiceCallError as exc:
+            logger.warning("Auth service update of user %s failed: %s", user_id, exc)
+
+    def set_password(self, user_id: str, password: str) -> None:
+        """``PUT /internal/users/{id}/password``. A user it doesn't have is skipped."""
+        if self.enabled:
+            self._must(
+                "PUT", f"/internal/users/{user_id}/password", {"password": password}, missing_ok=True
+            )
+
+    def push_role(self, role_id: str, name: str, permissions: list[str]) -> None:
+        """``PUT /internal/roles/{id}``. Never raises."""
+        self._try("PUT", f"/internal/roles/{role_id}", {"name": name, "permissions": permissions})
+
+    def rename_role(self, role_id: str, new_id: str, name: str) -> None:
+        """``POST /internal/roles/{id}/rename``. Never raises."""
+        self._try("POST", f"/internal/roles/{role_id}/rename", {"new_id": new_id, "name": name})
+
+    def remove_role(self, role_id: str) -> None:
+        """``DELETE /internal/roles/{id}``. Never raises; a 404 is fine."""
+        self._try("DELETE", f"/internal/roles/{role_id}", None)
+
+    def sync_roles(self, roles: list[dict[str, Any]]) -> dict[str, Any]:
+        """``POST /internal/roles/sync``. Raises InfrastructureError when the call fails."""
+        try:
+            response = self.session.request(
+                "POST",
+                f"{auth_service_url()}/internal/roles/sync",
+                data=_to_json({"roles": roles}),
+                headers={**self._internal_headers(), "Content-Type": "application/json"},
+                timeout=CATALOG_SYNC_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise InfrastructureError(f"Auth service is unreachable: {exc}") from exc
+        if response.status_code >= 300:
+            code = _error_code(response)
+            raise InfrastructureError(f"Role sync failed with {response.status_code} {code}".strip())
+        try:
+            result = response.json()
+        except ValueError:
+            return {}
+        return result if isinstance(result, dict) else {}
+
+    def _must(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        *,
+        missing_ok: bool = False,
+    ) -> None:
+        response = self._internal_call(method, path, body)
+        if response.status_code < 300:
+            return
+        remote_code = _error_code(response)
+        if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
+            logger.info("%s %s: the auth service has no such user", method, path)
+            return
+        logger.warning(
+            "Auth service refused %s %s: %s %s", method, path, response.status_code, remote_code
+        )
+        raise AuthServiceCallError(
+            f"The auth service refused this change ({response.status_code} {remote_code})".strip(),
+            code="AUTH_SERVICE_SYNC_FAILED",
+            status_code=502,
+        )
+
+    def _try(self, method: str, path: str, body: dict[str, Any] | None) -> None:
+        if not self.enabled:
+            return
+        try:
+            response = self._internal_call(method, path, body)
+        except AuthServiceCallError as exc:
+            logger.warning("Auth service %s %s failed: %s", method, path, exc)
+            return
+        if response.status_code >= 300 and not (method == "DELETE" and response.status_code == 404):
+            logger.warning(
+                "Auth service %s %s answered %s %s",
+                method,
+                path,
+                response.status_code,
+                _error_code(response),
+            )
+
+    def _internal_call(
+        self, method: str, path: str, body: dict[str, Any] | None
+    ) -> requests.Response:
+        headers = self._internal_headers()
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = _to_json(body)
+        try:
+            return self.session.request(
+                method,
+                f"{auth_service_url()}{path}",
+                data=data,
+                headers=headers,
+                timeout=INTERNAL_TIMEOUT,
+            )
+        except requests.Timeout as exc:
+            raise AuthServiceCallError(
+                "The auth service did not answer in time",
+                code="AUTH_SERVICE_TIMEOUT",
+                status_code=504,
+            ) from exc
+        except requests.RequestException as exc:
+            raise AuthServiceCallError(
+                "The auth service could not be reached",
+                code="AUTH_SERVICE_UNAVAILABLE",
+                status_code=502,
+            ) from exc
+
     # ----- catalog ---------------------------------------------------------
 
     def push_catalog_item(self, kind: str, item: dict[str, Any]) -> None:

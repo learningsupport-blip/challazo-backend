@@ -142,7 +142,9 @@ class VerificationService:
         email = request.email
         user = self.user_service.find_by_field("email", email)
         user_id = str((user or {}).get("id") or "").strip()
-        if not user or not user_id:
+        # The password of an auth service user is not in Firebase: the
+        # frontend sends them to the auth service reset on this 404.
+        if not user or not user_id or user.get("auth_source") == "auth_service":
             raise NotFoundError(
                 "No account found with this email",
                 code="ACCOUNT_NOT_FOUND",

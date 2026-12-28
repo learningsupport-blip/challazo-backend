@@ -197,7 +197,7 @@ After the import, the auth service's tokens carry `legacy_uid`, which this backe
 
 ### Password reset
 
-1. `POST /auth/forgot-password/start` — `{ "email" }`.
+1. `POST /auth/forgot-password/start` — `{ "email" }`. A user who signed up through the auth service (`auth_source: auth_service`) gets 404 `ACCOUNT_NOT_FOUND` here and from `POST /auth/login`, so the frontend uses the auth service login and reset.
 2. Email OTP, then Firebase Phone Auth on the registered mobile.
 3. `POST /auth/forgot-password/reset` — sets the new password and revokes refresh tokens. It does not log the user in.
 

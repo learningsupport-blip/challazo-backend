@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from app.middleware.auth_middleware import get_current_user
-from app.exceptions import AppError, http_exception_from_app_error
+from app.exceptions import AppError, NotFoundError, http_exception_from_app_error
 from app.dependencies import (
     get_access_service,
     get_app_settings_service,
@@ -470,6 +470,9 @@ async def login(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found in database",
             )
+        if user_data.get("auth_source") == "auth_service":
+            # The account lives in the auth service: sign in through /auth-v2.
+            raise NotFoundError("No account found with this email", code="ACCOUNT_NOT_FOUND")
 
         id_token = await run_sync(
             firebase.sign_in_get_id_token,

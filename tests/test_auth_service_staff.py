@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 import tests.test_forgot_password as forgot
 import tests.test_staff_profile as staff_profile
 from app.dependencies import get_access_service, get_firebase, get_user_service
-from app.exceptions import ConflictError, InfrastructureError
+from app.exceptions import ConflictError, InfrastructureError, NotFoundError
 from app.main import app
 from app.middleware.auth_middleware import get_current_user, get_super_admin_user
 from app.models.access_model import (
@@ -573,6 +573,50 @@ def test_failed_auth_service_reset_keeps_the_old_password():
     assert firebase.password_updates == []
     # The session stays, so the user can try again.
     assert firebase.get_document("verification_sessions", session_id) is not None
+
+
+def test_forgot_password_sends_an_auth_service_user_elsewhere():
+    service, firebase, email = forgot._service(datetime(2026, 9, 4, 12, 0, tzinfo=IST))
+    forgot._seed_user(firebase)
+    firebase.update_document("users", "uid-ada", {"auth_source": "auth_service"})
+
+    with pytest.raises(NotFoundError) as missing:
+        service.start_password_reset(ForgotPasswordStartRequest(email="ada@example.com"))
+
+    assert missing.value.code == "ACCOUNT_NOT_FOUND"
+    assert email.sent_to == []
+
+
+def _old_login(monkeypatch, user_doc):
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "challazo-test")
+    monkeypatch.setenv("FIREBASE_WEB_API_KEY", "web-key")
+    firebase = MagicMock()
+    firebase.get_user_by_email.return_value = MagicMock(uid="uid-ada", email="ada@example.com")
+    users = MagicMock()
+    users.get_user.return_value = user_doc
+    app.dependency_overrides[get_firebase] = lambda: firebase
+    app.dependency_overrides[get_user_service] = lambda: users
+    app.dependency_overrides[get_access_service] = lambda: MagicMock()
+    response = TestClient(app).post(
+        "/auth/login", json={"email": "ada@example.com", "password": "Secret12"}
+    )
+    return response, firebase
+
+
+def test_old_login_sends_an_auth_service_user_elsewhere(monkeypatch):
+    response, firebase = _old_login(
+        monkeypatch, {"id": "uid-ada", "role": "student", "auth_source": "auth_service"}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "ACCOUNT_NOT_FOUND"
+    firebase.sign_in_get_id_token.assert_not_called()
+
+
+def test_old_login_still_signs_in_a_firebase_user(monkeypatch):
+    _, firebase = _old_login(monkeypatch, {"id": "uid-ada", "role": "student"})
+
+    firebase.sign_in_get_id_token.assert_called_once_with("ada@example.com", "Secret12")
 
 
 def _change_password_client(auth_client, monkeypatch):

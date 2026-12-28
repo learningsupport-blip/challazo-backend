@@ -234,7 +234,10 @@ class AuthServiceClient:
         """``PUT /internal/users/{id}/password``. A user it doesn't have is skipped."""
         if self.enabled:
             self._must(
-                "PUT", f"/internal/users/{user_id}/password", {"password": password}, missing_ok=True
+                "PUT",
+                f"/internal/users/{user_id}/password",
+                {"password": password},
+                missing_ok=True,
             )
 
     def push_role(self, role_id: str, name: str, permissions: list[str]) -> None:
@@ -263,7 +266,9 @@ class AuthServiceClient:
             raise InfrastructureError(f"Auth service is unreachable: {exc}") from exc
         if response.status_code >= 300:
             code = _error_code(response)
-            raise InfrastructureError(f"Role sync failed with {response.status_code} {code}".strip())
+            raise InfrastructureError(
+                f"Role sync failed with {response.status_code} {code}".strip()
+            )
         try:
             result = response.json()
         except ValueError:

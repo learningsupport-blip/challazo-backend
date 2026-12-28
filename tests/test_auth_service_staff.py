@@ -402,7 +402,9 @@ def test_super_admin_update_pushes_only_the_name():
 
     service.update_staff_user("super-1", StaffUserUpdateRequest(first_name="Super", last_name="A"))
 
-    assert client.calls == [("try_update_user", "super-1", {"first_name": "Super", "last_name": "A"})]
+    assert client.calls == [
+        ("try_update_user", "super-1", {"first_name": "Super", "last_name": "A"})
+    ]
 
 
 def test_staff_update_is_saved_when_the_push_fails():

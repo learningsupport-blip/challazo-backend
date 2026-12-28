@@ -168,7 +168,9 @@ class AuthMirrorService:
         for doc in self.firebase.query_collection(USERS, "email", "==", email):
             if doc.get("id") != user_id and doc.get("auth_source") != AUTH_SOURCE:
                 logger.warning(
-                    "Auth service user %s has the email of Firebase account %s", user_id, doc.get("id")
+                    "Auth service user %s has the email of Firebase account %s",
+                    user_id,
+                    doc.get("id"),
                 )
                 raise ConflictError(
                     "This account is not linked to its Challazo account yet",

@@ -11,6 +11,7 @@ import requests
 from fastapi.testclient import TestClient
 
 import tests.test_forgot_password as forgot
+import tests.test_staff_profile as staff_profile
 from app.dependencies import get_access_service, get_firebase, get_user_service
 from app.exceptions import InfrastructureError
 from app.main import app
@@ -22,10 +23,16 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.models.user_model import CurrentUser
-from app.models.verification_model import ForgotPasswordResetRequest, ForgotPasswordStartRequest
+from app.models.verification_model import (
+    ForgotPasswordResetRequest,
+    ForgotPasswordStartRequest,
+    StaffProfileCompleteRequest,
+    StaffProfileStartRequest,
+)
 from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.user_service import UserService
+from app.utils.phone import ten_digit_mobile
 from app.utils.time import IST
 from tests.signup_v2_fakes import FakeFirebase
 
@@ -603,6 +610,63 @@ def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     firebase.update_user_password.assert_not_called()
+
+
+def _verified_staff_profile(client):
+    service, firebase = staff_profile._service()
+    service.user_service.auth_service = client
+    session_id = service.start_staff_profile(
+        "staff-1",
+        StaffProfileStartRequest(email="ada@challazo.com", mobile_number="9876543210"),
+    )
+    firebase.update_document(
+        "verification_sessions", session_id, {"email_verified": True, "phone_verified": True}
+    )
+    request = StaffProfileCompleteRequest(
+        session_id=session_id,
+        email="ada@challazo.com",
+        mobile_number="+919876543210",
+        employee_id="EMP-1",
+    )
+    return service, firebase, request
+
+
+def test_staff_profile_complete_is_sent_to_auth_service_first():
+    client = RecordingClient()
+    service, firebase, request = _verified_staff_profile(client)
+
+    service.complete_staff_profile("staff-1", request)
+
+    assert client.calls == [
+        (
+            "update_user",
+            "staff-1",
+            {
+                "profile_completed": True,
+                "employee_id": "EMP-1",
+                "mobile_number": "9876543210",
+                "email_verified": True,
+                "phone_verified": True,
+            },
+        )
+    ]
+    assert firebase.get_document("users", "staff-1")["profile_completed"] is True
+
+
+def test_failed_auth_service_profile_keeps_the_profile_open():
+    service, firebase, request = _verified_staff_profile(RecordingClient(error=_down()))
+
+    with pytest.raises(AuthServiceCallError):
+        service.complete_staff_profile("staff-1", request)
+
+    assert firebase.get_document("users", "staff-1")["profile_completed"] is False
+    assert firebase.get_document("verification_sessions", request.session_id) is not None
+
+
+def test_ten_digit_mobile():
+    assert ten_digit_mobile("+919876543210") == "9876543210"
+    assert ten_digit_mobile("98765 43210") == "9876543210"
+    assert ten_digit_mobile(None) == ""
 
 
 def test_evaluator_delete_without_url_skips_a_firebase_evaluator(monkeypatch):

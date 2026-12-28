@@ -47,7 +47,7 @@ from app.services.university_service import UniversityService
 from app.services.user_service import UserService
 from app.utils.ids import new_uuid
 from app.utils.otp import generate_otp, hash_otp, otp_matches
-from app.utils.phone import normalize_e164
+from app.utils.phone import normalize_e164, ten_digit_mobile
 from app.utils.time import now_ist, now_ist_iso, parse_to_ist
 
 
@@ -857,6 +857,18 @@ class VerificationService:
         if taken and taken.get("id") != user_id:
             raise ConflictError("Employee ID is already registered", code="EMPLOYEE_ID_TAKEN")
 
+        # Must reach the auth service: its login checks profile_completed too.
+        # Sent first, so a failure leaves the profile open in both places.
+        self.user_service.auth_service.update_user(
+            user_id,
+            {
+                "profile_completed": True,
+                "employee_id": employee_id,
+                "mobile_number": ten_digit_mobile(request.mobile_number),
+                "email_verified": email_on,
+                "phone_verified": phone_on,
+            },
+        )
         self.user_service.update_user(
             user_id,
             {

@@ -117,12 +117,22 @@ async def complete_staff_profile(
     current_user: CurrentUser = Depends(get_current_user),
     verification: VerificationService = Depends(get_verification_service),
 ) -> StaffProfileCompleteResponse:
-    """Save employee ID after email and mobile are both verified."""
-    completed = await run_sync(
-        verification.complete_staff_profile,
-        current_user.user_id,
-        payload,
-    )
+    """
+    Save employee ID after email and mobile are both verified.
+
+    Works for staff from Firebase and from the auth service. The auth service
+    gets the profile first (a user it doesn't have is skipped); if it refuses,
+    nothing is saved: 502 ``AUTH_SERVICE_SYNC_FAILED`` /
+    ``AUTH_SERVICE_UNAVAILABLE`` or 504 ``AUTH_SERVICE_TIMEOUT``.
+    """
+    try:
+        completed = await run_sync(
+            verification.complete_staff_profile,
+            current_user.user_id,
+            payload,
+        )
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return StaffProfileCompleteResponse(**completed)
 
 

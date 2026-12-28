@@ -32,3 +32,11 @@ def normalize_e164(value: str) -> str:
     if not _E164.match(digits):
         raise ValueError("Mobile number must be a valid E.164 number")
     return digits
+
+
+def ten_digit_mobile(value: str | None) -> str:
+    """``+919876543210`` -> ``9876543210``: the form challazo-auth-service stores."""
+    raw = re.sub(r"[\s-]", "", value or "")
+    if raw.startswith("+91"):
+        raw = raw[3:]
+    return raw

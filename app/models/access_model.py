@@ -88,7 +88,8 @@ class StaffUserCreateRequest(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=50)
     last_name: str = Field(..., min_length=1, max_length=50)
     email: str = Field(..., min_length=3, max_length=200)
-    password: str = Field(..., min_length=8, max_length=128)
+    # The strength rule is checked by the service: 400 WEAK_PASSWORD.
+    password: str = Field(..., min_length=1, max_length=128)
     role_id: str = Field(
         ...,
         min_length=1,

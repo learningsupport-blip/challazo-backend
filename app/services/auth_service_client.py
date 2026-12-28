@@ -290,11 +290,22 @@ class AuthServiceClient:
         if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
             logger.info("%s %s: the auth service has no such user", method, path)
             return
+        # The auth service's message names the field (e.g. "password: Password
+        # must contain at least 1 letter and 1 number"). It never repeats a value.
+        remote_message = _error_message(response)
         logger.warning(
-            "Auth service refused %s %s: %s %s", method, path, response.status_code, remote_code
+            "Auth service refused %s %s: %s %s %s",
+            method,
+            path,
+            response.status_code,
+            remote_code,
+            remote_message,
         )
+        reason = f"{response.status_code} {remote_code}".strip()
+        if remote_message:
+            reason = f"{reason}: {remote_message}"
         raise AuthServiceCallError(
-            f"The auth service refused this change ({response.status_code} {remote_code})".strip(),
+            f"The auth service refused this change ({reason})",
             code="AUTH_SERVICE_SYNC_FAILED",
             status_code=502,
         )
@@ -421,6 +432,18 @@ def _error_code(response: requests.Response) -> str:
     if isinstance(detail, dict):
         return str(detail.get("code") or "")
     return ""
+
+
+def _error_message(response: requests.Response, limit: int = 300) -> str:
+    """``detail.message`` (or a plain ``detail``) from an error body, cut to ``limit``."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict):
+        detail = detail.get("message")
+    return str(detail or "")[:limit]
 
 
 def _set_cookie_headers(response: requests.Response) -> list[str]:

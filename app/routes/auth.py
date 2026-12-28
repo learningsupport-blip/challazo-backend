@@ -54,6 +54,7 @@ from app.models.verification_model import (
     StudentProfileStartResponse,
     VerificationOkResponse,
     VerifyPhoneTokenRequest,
+    require_strong_password,
 )
 from app.services.app_settings_service import AppSettingsService, verification_due_for
 from app.services.firebase import FirebaseService
@@ -609,6 +610,7 @@ async def change_password(
     ``AUTH_SERVICE_SYNC_FAILED`` / ``AUTH_SERVICE_UNAVAILABLE`` or 504
     ``AUTH_SERVICE_TIMEOUT``.
     """
+    require_strong_password(request.new_password)
     must_verify = require_current_password_on_change() or bool(request.current_password)
     if require_current_password_on_change() and not request.current_password:
         raise HTTPException(

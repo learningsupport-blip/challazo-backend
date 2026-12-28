@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+from app.exceptions import BadRequestError
 from app.models.string_utils import strip_required
 from app.models.user_model import NXTWAVE_EMAIL_DOMAIN
 from app.utils.phone import normalize_e164
@@ -24,6 +25,17 @@ def validate_password_strength(password: str) -> str:
     if not _PASSWORD_LETTER.search(password) or not _PASSWORD_DIGIT.search(password):
         raise ValueError("Password must contain at least 1 letter and 1 number")
     return password
+
+
+def require_strong_password(password: str) -> None:
+    """
+    400 WEAK_PASSWORD with the rule it breaks. The auth service has the same
+    rule, so check before Firebase or the auth service is touched.
+    """
+    try:
+        validate_password_strength(password)
+    except ValueError as exc:
+        raise BadRequestError(str(exc), code="WEAK_PASSWORD") from exc
 
 
 def validate_nxtwave_email(email: str) -> str:
@@ -333,8 +345,9 @@ class ForgotPasswordResetRequest(BaseModel):
     session_id: str = Field(..., min_length=8, max_length=80)
     email: EmailStr
     mobile_number: str = Field(..., min_length=8, max_length=20)
-    new_password: str = Field(..., min_length=8, max_length=128)
-    confirm_password: str | None = Field(None, min_length=8, max_length=128)
+    # The strength rule is checked by the service: 400 WEAK_PASSWORD.
+    new_password: str = Field(..., min_length=1, max_length=128)
+    confirm_password: str | None = Field(None, min_length=1, max_length=128)
 
     @field_validator("session_id", mode="before")
     @classmethod
@@ -350,11 +363,6 @@ class ForgotPasswordResetRequest(BaseModel):
     @classmethod
     def normalize_mobile(cls, value: str) -> str:
         return normalize_e164(value)
-
-    @field_validator("new_password")
-    @classmethod
-    def password_rules(cls, value: str) -> str:
-        return validate_password_strength(value)
 
     @model_validator(mode="after")
     def passwords_match(self) -> "ForgotPasswordResetRequest":

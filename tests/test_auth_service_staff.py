@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 import tests.test_forgot_password as forgot
 import tests.test_staff_profile as staff_profile
 from app.dependencies import get_access_service, get_firebase, get_user_service
-from app.exceptions import ConflictError, InfrastructureError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, InfrastructureError, NotFoundError
 from app.main import app
 from app.middleware.auth_middleware import get_current_user, get_super_admin_user
 from app.models.access_model import (
@@ -351,6 +351,113 @@ def test_create_custom_staff_creates_auth_service_user():
     assert firebase.get_document("users", "new-student-uid")["role"] == "custom"
 
 
+def test_create_staff_sends_exactly_what_the_auth_service_takes():
+    # The body POST /internal/users accepted when called by hand (201).
+    session = _session(_reply(201))
+    firebase, service = _staff_service(AuthServiceClient(session=session))
+    firebase.set_document(
+        "roles",
+        "test-team",
+        {"name": "Test Team", "key": "test-team", "assignable": True, "permissions": []},
+    )
+
+    service.create_staff_user(
+        StaffUserCreateRequest(
+            first_name="Test",
+            last_name="Staff",
+            email="test.staff2@example.com",
+            password="Test12345",
+            role_id="test-team",
+        ),
+        "super-1",
+    )
+
+    args, body, headers = _sent(session)
+    assert args == ("POST", f"{AUTH_URL}/internal/users")
+    assert headers["Content-Type"] == "application/json"
+    assert body == {
+        "legacy_uid": "new-student-uid",
+        "email": "test.staff2@example.com",
+        "first_name": "Test",
+        "last_name": "Staff",
+        "role": "custom",
+        "custom_role_id": "test-team",
+        "profile_completed": False,
+        "password": "Test12345",
+    }
+
+
+WEAK_PASSWORDS = [
+    ("12345678", "Password must contain at least 1 letter and 1 number"),
+    ("testpassword", "Password must contain at least 1 letter and 1 number"),
+    ("Test1", "Password must be at least 8 characters"),
+]
+
+
+@pytest.mark.parametrize("password, rule", WEAK_PASSWORDS)
+def test_weak_staff_password_is_refused_before_anything_is_created(password, rule):
+    # The auth service refused these with 422 after Firebase already took them.
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.create_user = MagicMock()
+
+    with pytest.raises(BadRequestError) as exc:
+        service.create_staff_user(
+            StaffUserCreateRequest(
+                first_name="Test",
+                last_name="Staff",
+                email="test.staff2@example.com",
+                password=password,
+                role_id="campus-team",
+            ),
+            "super-1",
+        )
+
+    assert exc.value.code == "WEAK_PASSWORD"
+    assert exc.value.detail == rule
+    firebase.create_user.assert_not_called()
+    assert client.calls == []
+
+
+def test_weak_staff_password_route_answers_400():
+    firebase, service = _staff_service()
+    app.dependency_overrides[get_super_admin_user] = _super_admin
+    app.dependency_overrides[get_access_service] = lambda: service
+
+    response = TestClient(app).post(
+        "/admin/access/users",
+        json={
+            "first_name": "Test",
+            "last_name": "Staff",
+            "email": "test.staff2@example.com",
+            "password": "12345678",
+            "role_id": "campus-team",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == {
+        "code": "WEAK_PASSWORD",
+        "message": "Password must contain at least 1 letter and 1 number",
+    }
+
+
+def test_refusal_reason_is_in_the_error_and_the_log(caplog):
+    message = "password: Password must contain at least 1 letter and 1 number"
+    reply = _reply(422, body={"detail": {"code": "VALIDATION_ERROR", "message": message}})
+    client = AuthServiceClient(session=_session(reply))
+
+    with caplog.at_level("WARNING"), pytest.raises(AuthServiceCallError) as exc:
+        client.create_user({"legacy_uid": "u1", "password": "testpassword"})
+
+    assert exc.value.status_code == 502
+    assert exc.value.detail == (
+        f"The auth service refused this change (422 VALIDATION_ERROR: {message})"
+    )
+    assert message in caplog.text
+    assert "testpassword" not in caplog.text
+
+
 def test_create_admin_sends_no_custom_role_id():
     client = RecordingClient()
     _, service = _staff_service(client)
@@ -657,6 +764,40 @@ def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     firebase.update_user_password.assert_not_called()
+
+
+@pytest.mark.parametrize("password, rule", WEAK_PASSWORDS)
+def test_weak_password_change_is_refused_before_anything_changes(monkeypatch, password, rule):
+    client = RecordingClient()
+    http, firebase = _change_password_client(client, monkeypatch)
+
+    response = http.post(
+        "/auth/change-password",
+        json={"new_password": password, "confirm_new_password": password},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == {"code": "WEAK_PASSWORD", "message": rule}
+    assert client.calls == []
+    firebase.update_user_password.assert_not_called()
+
+
+@pytest.mark.parametrize("password, rule", WEAK_PASSWORDS)
+def test_weak_forgot_password_reset_is_refused_before_anything_changes(password, rule):
+    client = RecordingClient()
+    service, firebase, session_id = _verified_reset(client)
+    request = _reset_request(session_id)
+    request.new_password = password
+    request.confirm_password = password
+
+    with pytest.raises(BadRequestError) as exc:
+        service.reset_password(request)
+
+    assert exc.value.code == "WEAK_PASSWORD"
+    assert exc.value.detail == rule
+    assert client.calls == []
+    assert firebase.password_updates == []
+    assert firebase.get_document("verification_sessions", session_id) is not None
 
 
 # ----- mirror ----------------------------------------------------------------

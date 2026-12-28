@@ -37,6 +37,7 @@ from app.models.verification_model import (
     StudentProfileStartRequest,
     RegisterStartRequest,
     VerifyPhoneTokenRequest,
+    require_strong_password,
     validate_nxtwave_email,
 )
 from app.services.email_service import EmailService, get_email_service
@@ -189,6 +190,7 @@ class VerificationService:
         a user it doesn't have is skipped). If that fails, AuthServiceCallError
         is raised and the Firebase password is not changed.
         """
+        require_strong_password(request.new_password)
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_PASSWORD_RESET)
         session_email, session_phone = self._require_verified_identifiers(session)

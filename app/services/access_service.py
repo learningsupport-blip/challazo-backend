@@ -13,6 +13,7 @@ from app.models.access_model import (
     StaffUserCreateRequest,
     StaffUserUpdateRequest,
 )
+from app.models.verification_model import require_strong_password
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.time import now_ist_iso
@@ -326,6 +327,7 @@ class AccessService:
 
     def create_staff_user(self, request: StaffUserCreateRequest, created_by: str) -> dict[str, Any]:
         """Create a Firebase login and attach Admin or a custom role."""
+        require_strong_password(request.password)
         role_id = request.role_id.strip()
         role = self.firebase.get_document(self.collection, role_id)
         profile_role, custom_role_id = self._assignment_for_role(role_id)

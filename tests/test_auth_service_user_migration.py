@@ -60,7 +60,7 @@ def _profile(uid, **extra):
         "university_id": "u1",
         "batch_id": "b1",
         "niat_id": "N123",
-        "mobile_number": "+919876543210",
+        "mobile_no": "+919876543210",
         "profile_completed": True,
         "approval_status": "approved",
         "created_at": "2026-01-02T10:00:00+05:30",
@@ -94,7 +94,7 @@ def test_login_with_profile_maps_every_field():
         "university_id": "u1",
         "batch_id": "b1",
         "niat_id": "N123",
-        "mobile_number": "+919876543210",
+        "mobile_number": "9876543210",
         "profile_completed": True,
         "approval_status": "approved",
         "is_active": True,
@@ -127,6 +127,32 @@ def test_staff_disabled_and_incomplete_profile():
     assert user["is_active"] is False
     # No Firestore created_at: the Firebase account's creation time.
     assert user["created_at"] == "2025-01-01T00:00:00+00:00"
+
+
+def test_staff_send_employee_id_phone_verified_and_profile_completed():
+    plan = build_plan(
+        [_login("admin-1", "a@x.com"), _login("uid-1", "uid-1@example.com")],
+        [
+            _profile(
+                "admin-1",
+                email="a@x.com",
+                role="admin",
+                approval_status=None,
+                employee_id=" NW0001 ",
+                phone_verified=True,
+                profile_completed=True,
+            ),
+            _profile("uid-1"),
+        ],
+    )
+    sent = _by_uid(plan)
+    assert sent["admin-1"]["employee_id"] == "NW0001"
+    assert sent["admin-1"]["phone_verified"] is True
+    assert sent["admin-1"]["profile_completed"] is True
+    assert sent["admin-1"]["mobile_number"] == "9876543210"
+    # Students do their own profile in the auth service: no staff fields.
+    assert "employee_id" not in sent["uid-1"]
+    assert "phone_verified" not in sent["uid-1"]
 
 
 def test_custom_staff_role_is_sent_with_its_role_id():
@@ -258,16 +284,23 @@ def test_report_and_summary_have_no_hashes(tmp_path):
 
 
 class RecordingClient(AuthServiceClient):
-    def __init__(self, fail_on_batch=None, fail_catalog=False):
+    def __init__(self, fail_on_batch=None, fail_catalog=False, fail_roles=False):
         super().__init__(session=MagicMock())
         self.calls: list[tuple[str, int]] = []
         self.fail_on_batch = fail_on_batch
         self.fail_catalog = fail_catalog
+        self.fail_roles = fail_roles
 
     def sync_catalog(self, catalog):
         self.calls.append(("catalog", len(catalog["products"])))
         if self.fail_catalog:
             raise InfrastructureError("Catalog sync failed with 500")
+        return {}
+
+    def sync_roles(self, roles):
+        self.calls.append(("roles", len(roles)))
+        if self.fail_roles:
+            raise InfrastructureError("Role sync failed with 500")
         return {}
 
     def import_users(self, users):
@@ -294,12 +327,19 @@ def _big_plan(count):
 
 
 CATALOG = {"products": [{"id": "p1"}], "universities": [], "batches": []}
+ROLES = [{"id": "campus-team", "name": "Campus Team", "permissions": ["overview"]}]
 
 
 def test_apply_syncs_catalog_then_sends_batches_of_500():
     client = RecordingClient()
-    results = apply_plan(_big_plan(1001), client, CATALOG)
-    assert client.calls == [("catalog", 1), ("import", 500), ("import", 500), ("import", 1)]
+    results = apply_plan(_big_plan(1001), client, CATALOG, ROLES)
+    assert client.calls == [
+        ("catalog", 1),
+        ("roles", 1),
+        ("import", 500),
+        ("import", 500),
+        ("import", 1),
+    ]
     assert [result["created"] for result in results] == [500, 500, 1]
 
 
@@ -359,16 +399,24 @@ def test_import_results_sum_counts_and_list_problems():
 def test_apply_stops_at_a_failed_batch():
     client = RecordingClient(fail_on_batch=2)
     with pytest.raises(MigrationError) as exc:
-        apply_plan(_big_plan(1200), client, CATALOG)
+        apply_plan(_big_plan(1200), client, CATALOG, ROLES)
     assert "Batch 2 (users 501-1000)" in str(exc.value)
-    assert client.calls == [("catalog", 1), ("import", 500), ("import", 500)]
+    assert client.calls == [("catalog", 1), ("roles", 1), ("import", 500), ("import", 500)]
 
 
 def test_failed_catalog_sync_sends_no_users():
     client = RecordingClient(fail_catalog=True)
     with pytest.raises(MigrationError):
-        apply_plan(_big_plan(3), client, CATALOG)
+        apply_plan(_big_plan(3), client, CATALOG, ROLES)
     assert client.calls == [("catalog", 1)]
+
+
+def test_failed_role_sync_sends_no_users():
+    client = RecordingClient(fail_roles=True)
+    with pytest.raises(MigrationError) as exc:
+        apply_plan(_big_plan(3), client, CATALOG, ROLES)
+    assert "Role sync failed" in str(exc.value)
+    assert client.calls == [("catalog", 1), ("roles", 1)]
 
 
 def test_import_users_client_call():
@@ -454,7 +502,8 @@ def test_script_apply_sends_catalog_and_users(tmp_path, capsys):
 
     assert code == 0
     assert client.calls[0][0] == "catalog"
-    assert client.calls[1] == ("import", 1)
+    assert client.calls[1] == ("roles", 0)
+    assert client.calls[2] == ("import", 1)
     out = capsys.readouterr().out
     assert "Sent 1 users in 1 batches. The auth service reports:" in out
     assert "created:          1" in out

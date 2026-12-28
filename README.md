@@ -170,6 +170,29 @@ The separate challazo-auth-service can run next to the login above. Nothing is r
 - **Catalog.** Products, universities and batches stay managed here. Every create, update and delete is sent to the auth service with `X-Internal-Secret`: `PUT /internal/catalog/{products|universities|batches}/{id}` with the item, `DELETE` for removals. A failed call is logged and the change still succeeds. Super Admin `POST /admin/auth-service/sync-catalog` sends `{ "products", "universities", "batches" }` (full lists) to `POST /internal/catalog/sync`.
 - **Deleting a student.** `DELETE /admin/user/{id}` for a student with `auth_source: "auth_service"` first calls `DELETE /internal/users/{id}` on the auth service (`404 USER_NOT_FOUND` there counts as already deleted). If that fails, nothing is deleted here and the route answers `503 AUTH_SERVICE_DISABLED` (no `AUTH_SERVICE_URL`), `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT` or `502 AUTH_SERVICE_DELETE_FAILED` (the auth service answered with an error; its status and code are in the message). Firebase students are deleted as before.
 
+### Moving users to the auth service
+
+`scripts/migrate_users_to_auth_service.py` copies every Firebase login to the auth service through `POST /internal/users/import` (`X-Internal-Secret`, at most 500 users per request). It joins the Firebase Auth export and the Firestore `users` collection by uid (`localId` = document id):
+
+- A login with a profile is sent with `legacy_uid` (the uid), `email`, `first_name`, `last_name`, `role`, `product_id`, `university_id`, `batch_id`, `niat_id`, `mobile_number`, `profile_completed`, `approval_status`, `is_active` (false when the Firebase account is disabled), `created_at`, `firebase_password_hash` and `firebase_salt`.
+- A login without a profile is sent with only `legacy_uid`, `email`, the name if Firebase has one, and the hash and salt. The auth service imports it as a student with `profile_completed = false`.
+- A profile without a login is listed in the report and not sent. So are logins with no email, an unknown role, or an email another login also uses.
+
+```bash
+# 1. Export the logins (the file holds password hashes: keep it out of the repo, delete it after)
+firebase auth:export users.json --format=JSON --project <project-id>
+
+# 2. Dry run: prints a summary and writes auth_service_migration_report.csv, sends nothing
+python scripts/migrate_users_to_auth_service.py users.json --env-file .env.development.local
+
+# 3. Import: syncs the catalog first, then sends the users in batches of 500
+python scripts/migrate_users_to_auth_service.py users.json --apply --env-file .env.development.local
+```
+
+`--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET` (plus the usual `FIREBASE_*` settings). Use `--report <path>` to write the report elsewhere. The report has one row per user (`legacy_uid`, `email`, `role`, `action`, `has_password`, `problems`) and no hashes; it does hold emails, so don't commit or share it. Password hashes are never printed or written. If a batch fails, the script stops and says how many users were already sent.
+
+After the import, the auth service's tokens carry `legacy_uid`, which this backend uses as the user id (see **Tokens** above), so migrated users keep all their data.
+
 ### Password reset
 
 1. `POST /auth/forgot-password/start` — `{ "email" }`.

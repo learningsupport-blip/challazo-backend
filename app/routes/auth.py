@@ -123,7 +123,8 @@ async def complete_staff_profile(
 
     Works for staff from Firebase and from the auth service. The auth service
     gets the profile first (a user it doesn't have is skipped); if it refuses,
-    nothing is saved: 502 ``AUTH_SERVICE_SYNC_FAILED`` /
+    nothing is saved: 409 ``PHONE_TAKEN`` / ``EMPLOYEE_ID_TAKEN`` when another
+    account there has the number or ID, else 502 ``AUTH_SERVICE_SYNC_FAILED`` /
     ``AUTH_SERVICE_UNAVAILABLE`` or 504 ``AUTH_SERVICE_TIMEOUT``.
     """
     try:

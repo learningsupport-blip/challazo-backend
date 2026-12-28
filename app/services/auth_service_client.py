@@ -34,6 +34,12 @@ USER_IMPORT_BATCH_SIZE = 500
 
 CATALOG_KINDS = ("products", "universities", "batches")
 
+# 409s from PATCH /internal/users the user can fix: passed on as 409, not 502.
+TAKEN_MESSAGES = {
+    "PHONE_TAKEN": "This mobile number is already used by another account",
+    "EMPLOYEE_ID_TAKEN": "This employee ID is already used by another account",
+}
+
 
 def auth_service_url() -> str:
     return os.getenv("AUTH_SERVICE_URL", "").strip().rstrip("/")
@@ -290,6 +296,11 @@ class AuthServiceClient:
         if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
             logger.info("%s %s: the auth service has no such user", method, path)
             return
+        if response.status_code == 409 and remote_code in TAKEN_MESSAGES:
+            logger.info("%s %s: the auth service answered 409 %s", method, path, remote_code)
+            raise AuthServiceCallError(
+                TAKEN_MESSAGES[remote_code], code=remote_code, status_code=409
+            )
         # The auth service's message names the field (e.g. "password: Password
         # must contain at least 1 letter and 1 number"). It never repeats a value.
         remote_message = _error_message(response)

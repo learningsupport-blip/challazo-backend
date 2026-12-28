@@ -12,7 +12,12 @@ from fastapi.testclient import TestClient
 
 import tests.test_forgot_password as forgot
 import tests.test_staff_profile as staff_profile
-from app.dependencies import get_access_service, get_firebase, get_user_service
+from app.dependencies import (
+    get_access_service,
+    get_firebase,
+    get_user_service,
+    get_verification_service,
+)
 from app.exceptions import BadRequestError, ConflictError, InfrastructureError, NotFoundError
 from app.main import app
 from app.middleware.auth_middleware import get_current_user, get_super_admin_user
@@ -1003,6 +1008,58 @@ def test_failed_auth_service_profile_keeps_the_profile_open():
 
     assert firebase.get_document("users", "staff-1")["profile_completed"] is False
     assert firebase.get_document("verification_sessions", request.session_id) is not None
+
+
+TAKEN = [
+    ("PHONE_TAKEN", "This mobile number is already used by another account"),
+    ("EMPLOYEE_ID_TAKEN", "This employee ID is already used by another account"),
+]
+
+
+@pytest.mark.parametrize("code, message", TAKEN)
+def test_taken_in_the_auth_service_is_a_409(code, message):
+    client = AuthServiceClient(session=_session(_reply(409, code)))
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        client.update_user("staff-1", {"mobile_number": "9876543210"})
+
+    assert exc.value.status_code == 409
+    assert exc.value.code == code
+    assert exc.value.detail == message
+
+
+@pytest.mark.parametrize("code, message", TAKEN)
+def test_taken_in_the_auth_service_saves_nothing(code, message):
+    session = _session(_reply(409, code))
+    service, firebase, request = _verified_staff_profile(AuthServiceClient(session=session))
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        service.complete_staff_profile("staff-1", request)
+
+    assert exc.value.code == code
+    user = firebase.get_document("users", "staff-1")
+    assert user["profile_completed"] is False
+    assert not user.get("employee_id")
+    assert firebase.get_document("verification_sessions", request.session_id) is not None
+    # The auth service was asked once, and before anything was written.
+    assert session.request.call_count == 1
+
+
+def test_profile_route_answers_409_phone_taken():
+    session = _session(_reply(409, "PHONE_TAKEN"))
+    service, _, request = _verified_staff_profile(AuthServiceClient(session=session))
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        user_id="staff-1", email="ada@challazo.com", name="Ada", role="admin"
+    )
+    app.dependency_overrides[get_verification_service] = lambda: service
+
+    response = TestClient(app).post("/auth/profile/complete", json=request.model_dump())
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "PHONE_TAKEN",
+        "message": "This mobile number is already used by another account",
+    }
 
 
 def test_ten_digit_mobile():

@@ -287,10 +287,15 @@ async def delete_evaluator(
     Super Admin removes an evaluator from Evaluator Management.
 
     Deletes the Firestore profile and the Firebase Auth login. Assigned
-    submissions are left in place and become unassigned.
+    submissions are left in place and become unassigned. With the auth
+    service on, the evaluator is deleted there first; if that fails nothing
+    is deleted (502/504).
     """
     _ = super_admin
-    await run_sync(user_service.delete_evaluator_account, user_id)
+    try:
+        await run_sync(user_service.delete_evaluator_account, user_id)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     return {"message": "User deleted successfully"}
 
 
@@ -302,6 +307,9 @@ async def approve_evaluator(
 ) -> UserResponse:
     """
     Approve a pending evaluator registration.
+
+    Approving an approved evaluator is fine: it sends the approval to the
+    auth service again.
     """
     try:
         updated_user = await run_sync(user_service.approve_evaluator, user_id)
@@ -370,12 +378,8 @@ async def update_user(
                 detail="User not found",
             )
 
-        update_data = {}
         if data.name is not None:
-            update_data["name"] = data.name
-
-        if update_data:
-            await run_sync(user_service.update_user, user_id, update_data)
+            await run_sync(user_service.update_name, user_id, data.name)
 
         updated_user = await run_sync(user_service.get_user, user_id)
         if not updated_user:

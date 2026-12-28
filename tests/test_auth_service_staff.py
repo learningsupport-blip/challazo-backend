@@ -9,7 +9,7 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from app.dependencies import get_access_service
+from app.dependencies import get_access_service, get_user_service
 from app.exceptions import InfrastructureError
 from app.main import app
 from app.middleware.auth_middleware import get_super_admin_user
@@ -22,6 +22,7 @@ from app.models.access_model import (
 from app.models.user_model import CurrentUser
 from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
+from app.services.user_service import UserService
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
@@ -448,3 +449,85 @@ def test_staff_routes_return_the_auth_service_error():
     for response in (created, deleted):
         assert response.status_code == 502
         assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
+
+
+# ----- evaluators and admin name change --------------------------------------
+
+
+def _user_service(client=None):
+    firebase = FakeFirebase()
+    return firebase, UserService(firebase=firebase, auth_service=client or RecordingClient())
+
+
+def test_approving_an_evaluator_is_pushed_and_can_be_repeated():
+    client = RecordingClient()
+    firebase, service = _user_service(client)
+    firebase.set_document("users", "eval-1", {"role": "evaluator", "approval_status": "pending"})
+
+    assert service.approve_evaluator("eval-1")["approval_status"] == "approved"
+    # Approving again resends it, for when the first push failed.
+    service.approve_evaluator("eval-1")
+
+    assert client.calls == [
+        ("try_update_user", "eval-1", {"approval_status": "approved"}),
+        ("try_update_user", "eval-1", {"approval_status": "approved"}),
+    ]
+
+
+def test_approval_is_saved_when_the_push_fails():
+    firebase, service = _user_service(AuthServiceClient(session=_session(requests.Timeout())))
+    firebase.set_document("users", "eval-1", {"role": "evaluator", "approval_status": "pending"})
+
+    service.approve_evaluator("eval-1")
+
+    assert firebase.get_document("users", "eval-1")["approval_status"] == "approved"
+
+
+def test_admin_name_change_is_pushed_as_first_and_last_name():
+    client = RecordingClient()
+    firebase, service = _user_service(client)
+    firebase.set_document("users", "eval-1", {"role": "evaluator", "name": "Old"})
+
+    service.update_name("eval-1", "Sita Devi Rao")
+
+    assert firebase.get_document("users", "eval-1")["name"] == "Sita Devi Rao"
+    assert client.calls == [
+        ("try_update_user", "eval-1", {"first_name": "Sita", "last_name": "Devi Rao"})
+    ]
+
+
+def test_evaluator_delete_goes_to_auth_service_first():
+    client = RecordingClient()
+    firebase, service = _user_service(client)
+    firebase.set_document("users", "eval-1", {"role": "evaluator"})
+
+    service.delete_evaluator_account("eval-1")
+
+    assert client.calls == [("delete_user", "eval-1")]
+    assert firebase.get_document("users", "eval-1") is None
+
+
+def test_failed_evaluator_delete_keeps_the_evaluator():
+    firebase, service = _user_service(RecordingClient(error=_down()))
+    firebase.set_document("users", "eval-1", {"role": "evaluator"})
+    app.dependency_overrides[get_user_service] = lambda: service
+    app.dependency_overrides[get_super_admin_user] = lambda: _super_admin()
+
+    response = TestClient(app).delete("/admin/evaluators/eval-1")
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
+    assert firebase.get_document("users", "eval-1") is not None
+    assert firebase.deleted_users == []
+
+
+def test_evaluator_delete_without_url_skips_a_firebase_evaluator(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    session = MagicMock()
+    firebase, service = _user_service(AuthServiceClient(session=session))
+    firebase.set_document("users", "eval-1", {"role": "evaluator"})
+
+    service.delete_evaluator_account("eval-1")
+
+    session.request.assert_not_called()
+    assert firebase.get_document("users", "eval-1") is None

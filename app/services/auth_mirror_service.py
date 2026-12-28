@@ -44,6 +44,17 @@ def with_plain_ids(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, **{name: plain_id(data[name]) for name in CATALOG_ID_FIELDS if name in data}}
 
 
+def challazo_user_id(claims: dict[str, Any]) -> str:
+    """
+    The user's id in Challazo for an auth service token.
+
+    A user migrated from Firebase carries ``legacy_uid``: their old Firebase
+    uid, which is still their ``users/{id}`` document and the id on all their
+    data. Everyone else is known by the auth service id (``sub``).
+    """
+    return str(claims.get("legacy_uid") or claims.get("sub") or "")
+
+
 class AuthMirrorService:
     def __init__(
         self,
@@ -55,7 +66,8 @@ class AuthMirrorService:
 
     def ensure_user(self, claims: dict[str, Any]) -> dict[str, Any]:
         """The mirror for a verified access token, refreshed when it is missing or stale."""
-        user_id = str(claims.get("sub") or "")
+        user_id = challazo_user_id(claims)
+        auth_id = str(claims.get("sub") or "")
         if claims.get("role") != "student":
             raise ForbiddenError(
                 "Only student accounts can use the auth service for now",
@@ -68,12 +80,12 @@ class AuthMirrorService:
         if existing and not self._is_stale(existing, claims):
             return existing
 
-        remote = self.client.fetch_user(user_id)
+        remote = self.client.fetch_user(auth_id)
         if not remote:
             if existing:
                 return existing
             raise NotFoundError("User not found in database")
-        saved = self.save(remote, existing=existing)
+        saved = self.save(remote, existing=existing, user_id=user_id)
         if saved is None:
             raise ForbiddenError(
                 "Only student accounts can use the auth service for now",
@@ -81,21 +93,27 @@ class AuthMirrorService:
             )
         return saved
 
-    def sync_user(self, user_id: str) -> dict[str, Any] | None:
-        """Fetch one user from the auth service and mirror it."""
-        remote = self.client.fetch_user(user_id)
+    def sync_user(self, auth_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+        """Fetch one user from the auth service and mirror it (as ``user_id`` when given)."""
+        remote = self.client.fetch_user(auth_id)
         if not remote:
             return None
-        return self.save(remote)
+        return self.save(remote, user_id=user_id)
 
     def save(
         self,
         remote: dict[str, Any],
         *,
         existing: dict[str, Any] | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Write ``users/{id}`` from an auth service user. Non-students are skipped."""
-        user_id = str(remote.get("id") or "")
+        """
+        Write ``users/{id}`` from an auth service user. Non-students are skipped.
+
+        ``user_id`` is the Challazo id (``legacy_uid`` for a migrated user);
+        without it the auth service id is used.
+        """
+        user_id = user_id or str(remote.get("id") or "")
         if not user_id or remote.get("role") != "student":
             logger.info("Not mirroring auth service user %s (role %s)", user_id, remote.get("role"))
             return None

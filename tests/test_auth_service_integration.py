@@ -299,7 +299,7 @@ def test_forward_login_sets_session_and_rewrites_refresh_cookie():
     assert cookies["access_token"]["path"] == "/"
     assert cookies["csrf_token"].value == body["csrf_token"]
 
-    mirror.sync_user.assert_called_once_with(STUDENT_ID)
+    mirror.sync_user.assert_called_once_with(STUDENT_ID, user_id=STUDENT_ID)
 
 
 def test_forward_error_passes_through_untouched():
@@ -344,7 +344,9 @@ def test_forward_profile_complete_mirrors_returned_user():
     )
     mirror = MagicMock()
     _proxy_client(fake, mirror).post("/auth-v2/student-profile/complete", json={})
-    mirror.save.assert_called_once_with({"id": STUDENT_ID, "role": "student"})
+    mirror.save.assert_called_once_with(
+        {"id": STUDENT_ID, "role": "student"}, user_id=STUDENT_ID
+    )
 
 
 def test_mirror_failure_does_not_fail_login():
@@ -796,6 +798,62 @@ def test_old_mirror_with_hyphenated_ids_gives_plain_ids_in_current_user():
     assert user.product_id == PRODUCT_ID
     assert user.university_id == UNIVERSITY_ID
     assert user.batch_id == BATCH_ID
+
+
+# ----- users migrated from Firebase (legacy_uid) -----------------------------
+
+LEGACY_UID = "Xk3fFirebaseUid0001"
+
+
+def test_migrated_user_keeps_firebase_id_and_profile():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    profile = {
+        "email": "asha@example.com",
+        "name": "Asha Rao",
+        "role": "student",
+        "product_id": PRODUCT_ID,
+        "university_id": UNIVERSITY_ID,
+        "batch_id": BATCH_ID,
+        "team_name": "Rockets",
+    }
+    firebase.set_document("users", LEGACY_UID, profile)
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+
+    user = _authenticate(_token(key, legacy_uid=LEGACY_UID), firebase, fake)
+
+    assert user.user_id == LEGACY_UID
+    assert user.name == "Asha Rao"
+    assert user.batch_id == BATCH_ID
+    assert fake.user_calls == []
+    # The Firebase profile is left exactly as it was; nothing under the new id.
+    assert firebase.get_document("users", LEGACY_UID) == profile
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+
+def test_migrated_user_without_profile_is_mirrored_under_legacy_uid():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STUDENT_ID: _remote_user()})
+
+    user = _authenticate(_token(key, legacy_uid=LEGACY_UID), firebase, fake)
+
+    assert user.user_id == LEGACY_UID
+    assert fake.user_calls == [STUDENT_ID]  # looked up by the auth service id
+    assert firebase.get_document("users", LEGACY_UID)["auth_source"] == "auth_service"
+    assert firebase.get_document("users", STUDENT_ID) is None
+
+
+def test_login_mirror_uses_legacy_uid():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=200,
+        body=json.dumps({"access_token": _token(_rsa_key(), legacy_uid=LEGACY_UID)}).encode(),
+        content_type="application/json",
+    )
+    mirror = MagicMock()
+    _proxy_client(fake, mirror).post("/auth-v2/login", json={})
+    mirror.sync_user.assert_called_once_with(STUDENT_ID, user_id=LEGACY_UID)
 
 
 # ----- catalog ---------------------------------------------------------------

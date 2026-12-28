@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, Response
 from app.dependencies import get_app_settings_service, get_firebase
 from app.models.settings_model import AuthModeResponse
 from app.services.app_settings_service import AppSettingsService
-from app.services.auth_mirror_service import AuthMirrorService
+from app.services.auth_mirror_service import AuthMirrorService, challazo_user_id
 from app.services.auth_service_client import (
     AuthServiceClient,
     ForwardedResponse,
@@ -166,13 +166,14 @@ async def forward_to_auth_service(
 def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: str) -> None:
     """Create or update ``users/{id}``. A failure is logged; the login still succeeds."""
     try:
+        claims = jwt.decode(access_token, options={"verify_signature": False})
+        user_id = challazo_user_id(claims) or None
         user = payload.get("user") if isinstance(payload, dict) else None
         if isinstance(user, dict) and user.get("id"):
-            mirror.save(user)
+            mirror.save(user, user_id=user_id)
             return
-        user_id = jwt.decode(access_token, options={"verify_signature": False}).get("sub")
-        if user_id:
-            mirror.sync_user(str(user_id))
+        if claims.get("sub"):
+            mirror.sync_user(str(claims["sub"]), user_id=user_id)
     except Exception:
         logger.exception("Could not mirror the auth service user")
 

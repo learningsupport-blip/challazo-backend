@@ -248,7 +248,7 @@ Shared collections and Gemini/GCS clients live on `SubmissionServiceBase`.
 3. Verify JWT (shape + project `aud`, then Admin SDK).
 4. Load `users/{uid}`. A valid Firebase token **without** a Firestore user → 404.
 
-A token whose `iss` is `AUTH_SERVICE_ISSUER` comes from challazo-auth-service instead. It is checked as RS256 against the auth service JWKS (cached, reloaded on an unknown `kid`), then the user is read from the Firestore mirror `users/{id}`, filled from `GET /internal/users/{id}` when missing or older than the token. Students only (`403 AUTH_SERVICE_STUDENTS_ONLY`). Both kinds are accepted whatever the switch says. `CurrentUser` has the same fields for both.
+A token whose `iss` is `AUTH_SERVICE_ISSUER` comes from challazo-auth-service instead. It is checked as RS256 against the auth service JWKS (cached, reloaded on an unknown `kid`), then the user is read from the Firestore mirror `users/{id}`, filled from `GET /internal/users/{id}` when missing or older than the token. Students only (`403 AUTH_SERVICE_STUDENTS_ONLY`). When the token has a `legacy_uid` claim (a user migrated from Firebase), that is the user id instead of `sub`, so `users/{legacy_uid}` and everything keyed by it still belong to them. Both kinds are accepted whatever the switch says. `CurrentUser` has the same fields for both.
 
 | Dependency | Rule |
 |------------|------|

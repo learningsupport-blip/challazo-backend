@@ -1,5 +1,7 @@
 """Super Admin roles, permissions, and staff logins."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from app.exceptions import ConflictError, NotFoundError
@@ -10,6 +12,7 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.services.access_service import AccessService, permission_for_path, permissions_for_request
+from app.services.auth_service_client import AuthServiceClient
 from app.utils.seeder import DEFAULT_SEED_USERS
 
 
@@ -43,6 +46,9 @@ class FakeFirebase:
         self.store.pop((collection, document_id), None)
         return True
 
+    def query_collection(self, collection, field, operator, value):
+        return [item for item in self.get_collection(collection) if item.get(field) == value]
+
     def get_user_by_email(self, email):
         for user in self.auth_users.values():
             if user["email"] == email:
@@ -68,6 +74,22 @@ class FakeFirebase:
         if user_id in self.auth_users:
             self.auth_users[user_id]["display_name"] = display_name
         return True
+
+
+class RecordingAuthService(AuthServiceClient):
+    """Hands out auth service ids on create and records deletes."""
+
+    def __init__(self) -> None:
+        super().__init__(session=MagicMock())
+        self.created: list[dict] = []
+        self.deleted: list[str] = []
+
+    def create_user(self, user):
+        self.created.append(user)
+        return f"auth-{len(self.created)}"
+
+    def delete_user(self, user_id):
+        self.deleted.append(user_id)
 
 
 def test_seed_users_include_only_super_admin():
@@ -291,7 +313,7 @@ def test_role_in_use_cannot_be_deleted():
 
 def test_assigning_admin_role_stores_the_builtin_admin_role():
     firebase = FakeFirebase()
-    service = AccessService(firebase=firebase)
+    service = AccessService(firebase=firebase, auth_service=RecordingAuthService())
     service.seed_builtin_admin_role()
     created = service.create_staff_user(
         StaffUserCreateRequest(
@@ -314,7 +336,7 @@ def test_assigning_admin_role_stores_the_builtin_admin_role():
 
 def test_custom_role_user_gets_only_that_roles_permissions():
     firebase = FakeFirebase()
-    service = AccessService(firebase=firebase)
+    service = AccessService(firebase=firebase, auth_service=RecordingAuthService())
     with pytest.raises(ValueError, match="Unknown permission"):
         service.create_role(
             RoleCreateRequest(name="Escalation", permissions=["role_management"]),
@@ -345,7 +367,7 @@ def test_create_staff_user_rejects_a_taken_email():
     firebase = FakeFirebase()
     service = AccessService(firebase=firebase)
     service.seed_builtin_admin_role()
-    firebase.auth_users["existing"] = {"email": "ada@challazo.com", "user_id": "existing"}
+    firebase.set_document("users", "existing", {"email": "ada@challazo.com", "role": "student"})
     with pytest.raises(ConflictError) as exc:
         service.create_staff_user(
             StaffUserCreateRequest(
@@ -362,7 +384,7 @@ def test_create_staff_user_rejects_a_taken_email():
 
 def test_update_staff_user_changes_name_and_role():
     firebase = FakeFirebase()
-    service = AccessService(firebase=firebase)
+    service = AccessService(firebase=firebase, auth_service=RecordingAuthService())
     service.seed_builtin_admin_role()
     created = service.create_staff_user(
         StaffUserCreateRequest(
@@ -395,19 +417,6 @@ def test_update_staff_user_changes_name_and_role():
     )
     assert restored["role"] == "admin"
     assert restored["custom_role_id"] is None
-
-
-class RecordingAuthService:
-    """Records the auth service calls a staff create and delete make."""
-
-    def __init__(self) -> None:
-        self.deleted: list[str] = []
-
-    def create_user(self, user):
-        return {}
-
-    def delete_user(self, user_id):
-        self.deleted.append(user_id)
 
 
 def test_delete_staff_user_removes_the_auth_service_login_and_firestore():

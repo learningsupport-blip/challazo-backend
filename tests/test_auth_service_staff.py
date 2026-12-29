@@ -47,6 +47,7 @@ from app.utils.time import IST
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
+STAFF_ID = "5b1e7c9a-2d4f-4e8a-b6c3-0f9d8e7a6b5c"
 
 
 class RecordingClient(AuthServiceClient):
@@ -64,6 +65,7 @@ class RecordingClient(AuthServiceClient):
     def create_user(self, user):
         self.calls.append(("create_user", user))
         self._fail()
+        return STAFF_ID
 
     def update_user(self, user_id, fields):
         self.calls.append(("update_user", user_id, fields))
@@ -138,18 +140,40 @@ def _sent(session):
 
 
 def test_create_user_posts_with_secret():
-    session = _session(_reply(201))
-    AuthServiceClient(session=session).create_user({"legacy_uid": "u1", "email": "a@x.com"})
+    session = _session(_reply(201, body={"id": STAFF_ID}))
+    AuthServiceClient(session=session).create_user({"email": "a@x.com"})
     args, body, headers = _sent(session)
     assert args == ("POST", f"{AUTH_URL}/internal/users")
-    assert body == {"legacy_uid": "u1", "email": "a@x.com"}
+    assert body == {"email": "a@x.com"}
     assert headers["X-Internal-Secret"] == "test-secret"
 
 
-def test_create_user_returns_the_created_user():
-    reply = _reply(201, body={"id": "3f2c-auth-id", "email": "a@x.com", "role": "admin"})
+def test_create_user_returns_the_new_id():
+    reply = _reply(201, body={"id": STAFF_ID, "email": "a@x.com", "role": "admin"})
     created = AuthServiceClient(session=_session(reply)).create_user({"email": "a@x.com"})
-    assert created == {"id": "3f2c-auth-id", "email": "a@x.com", "role": "admin"}
+    assert created == STAFF_ID
+
+
+def test_create_user_without_an_id_in_the_answer_fails():
+    client = AuthServiceClient(session=_session(_reply(201)))
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        client.create_user({"email": "a@x.com"})
+
+    assert exc.value.status_code == 502
+    assert exc.value.code == "AUTH_SERVICE_SYNC_FAILED"
+
+
+def test_create_user_without_url_is_a_503(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "")
+    session = MagicMock()
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        AuthServiceClient(session=session).create_user({"email": "a@x.com"})
+
+    assert exc.value.status_code == 503
+    assert exc.value.code == "AUTH_SERVICE_DISABLED"
+    session.request.assert_not_called()
 
 
 def test_create_user_email_taken_is_a_409():
@@ -270,7 +294,6 @@ def test_nothing_is_sent_without_url(monkeypatch):
     monkeypatch.setenv("AUTH_SERVICE_URL", "")
     session = MagicMock()
     client = AuthServiceClient(session=session)
-    client.create_user({"legacy_uid": "u1"})
     client.update_user("u1", {"first_name": "Sita"})
     client.set_password("u1", "N3w-Passw0rd!")
     client.push_role("r", "R", [])
@@ -363,7 +386,6 @@ def test_create_custom_staff_creates_auth_service_user():
         (
             "create_user",
             {
-                "legacy_uid": "new-student-uid",
                 "email": "sita@example.com",
                 "first_name": "Sita",
                 "last_name": "Rao",
@@ -374,12 +396,15 @@ def test_create_custom_staff_creates_auth_service_user():
             },
         )
     ]
-    assert firebase.get_document("users", "new-student-uid")["role"] == "custom"
+    stored = firebase.get_document("users", STAFF_ID)
+    assert stored["role"] == "custom"
+    assert stored["auth_source"] == "auth_service"
+    assert firebase.created == []  # no Firebase Auth user
 
 
 def test_create_staff_sends_exactly_what_the_auth_service_takes():
     # The body POST /internal/users accepted when called by hand (201).
-    session = _session(_reply(201))
+    session = _session(_reply(201, body={"id": STAFF_ID}))
     firebase, service = _staff_service(AuthServiceClient(session=session))
     firebase.set_document(
         "roles",
@@ -402,7 +427,6 @@ def test_create_staff_sends_exactly_what_the_auth_service_takes():
     assert args == ("POST", f"{AUTH_URL}/internal/users")
     assert headers["Content-Type"] == "application/json"
     assert body == {
-        "legacy_uid": "new-student-uid",
         "email": "test.staff2@example.com",
         "first_name": "Test",
         "last_name": "Staff",
@@ -425,7 +449,6 @@ def test_weak_staff_password_is_refused_before_anything_is_created(password, rul
     # The auth service refused these with 422 after Firebase already took them.
     client = RecordingClient()
     firebase, service = _staff_service(client)
-    firebase.create_user = MagicMock()
 
     with pytest.raises(BadRequestError) as exc:
         service.create_staff_user(
@@ -441,7 +464,6 @@ def test_weak_staff_password_is_refused_before_anything_is_created(password, rul
 
     assert exc.value.code == "WEAK_PASSWORD"
     assert exc.value.detail == rule
-    firebase.create_user.assert_not_called()
     assert client.calls == []
 
 
@@ -495,14 +517,37 @@ def test_create_admin_sends_no_custom_role_id():
     assert "custom_role_id" not in sent
 
 
-def test_failed_auth_service_create_undoes_the_staff_user():
+def test_failed_auth_service_create_saves_nothing():
     firebase, service = _staff_service(RecordingClient(error=_down()))
 
     with pytest.raises(AuthServiceCallError):
         service.create_staff_user(_staff_request("campus-team"), "super-1")
 
-    assert firebase.get_document("users", "new-student-uid") is None
-    assert firebase.deleted_users == ["new-student-uid"]
+    assert firebase.get_document("users", STAFF_ID) is None
+    assert firebase.query_collection("users", "email", "==", "sita@example.com") == []
+
+
+def test_failed_firestore_save_removes_the_auth_service_user():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document = MagicMock(side_effect=RuntimeError("Firestore down"))
+
+    with pytest.raises(RuntimeError):
+        service.create_staff_user(_staff_request("admin"), "super-1")
+
+    assert client.calls[-1] == ("delete_user", STAFF_ID)
+
+
+def test_email_already_in_firestore_is_refused_before_the_auth_service():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "old-uid", {"email": "sita@example.com", "role": "student"})
+
+    with pytest.raises(ConflictError) as exc:
+        service.create_staff_user(_staff_request("admin"), "super-1")
+
+    assert exc.value.code == "EMAIL_TAKEN"
+    assert client.calls == []
 
 
 def test_staff_update_is_pushed():

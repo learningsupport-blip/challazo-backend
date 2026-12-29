@@ -216,23 +216,35 @@ class AuthServiceClient:
         return result if isinstance(result, dict) else {}
 
     # ----- staff and roles -------------------------------------------------
-    # Firestore is written first. Calls that must go through raise
-    # AuthServiceCallError; the push_* / try_* calls only log. Nothing is sent
-    # while AUTH_SERVICE_URL is empty.
+    # Firestore is written first, except on create (it needs the new id).
+    # Calls that must go through raise AuthServiceCallError; the push_* / try_*
+    # calls only log. Nothing is sent while AUTH_SERVICE_URL is empty (create
+    # and delete then raise 503 AUTH_SERVICE_DISABLED).
 
-    def create_user(self, user: dict[str, Any]) -> dict[str, Any]:
+    def create_user(self, user: dict[str, Any]) -> str:
         """
-        ``POST /internal/users``; returns the created user (with its ``id``).
+        ``POST /internal/users``; returns the created user's ``id``.
         The body may hold a password: never logged.
         """
         if not self.enabled:
-            return {}
+            raise AuthServiceCallError(
+                "The auth service is not configured",
+                code="AUTH_SERVICE_DISABLED",
+                status_code=503,
+            )
         response = self._must("POST", "/internal/users", user)
         try:
             created = response.json()
         except ValueError:
-            return {}
-        return created if isinstance(created, dict) else {}
+            created = None
+        user_id = created.get("id") if isinstance(created, dict) else None
+        if not user_id:
+            raise AuthServiceCallError(
+                "The auth service did not return the new user's id",
+                code="AUTH_SERVICE_SYNC_FAILED",
+                status_code=502,
+            )
+        return str(user_id)
 
     def update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """``PATCH /internal/users/{id}``. A user the auth service doesn't have is skipped."""

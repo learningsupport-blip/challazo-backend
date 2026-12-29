@@ -14,6 +14,7 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.models.verification_model import require_strong_password
+from app.services.auth_mirror_service import AUTH_SOURCE
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.time import now_ist_iso
@@ -326,34 +327,44 @@ class AccessService:
         ]
 
     def create_staff_user(self, request: StaffUserCreateRequest, created_by: str) -> dict[str, Any]:
-        """Create a Firebase login and attach Admin or a custom role."""
+        """
+        Create the login in the auth service, then ``users/{id}`` under the id
+        it returns, with Admin or a custom role.
+        """
         require_strong_password(request.password)
         role_id = request.role_id.strip()
         role = self.firebase.get_document(self.collection, role_id)
         profile_role, custom_role_id = self._assignment_for_role(role_id)
 
         email = request.email.lower()
-        if self.firebase.get_user_by_email(email):
+        if self.firebase.query_collection("users", "email", "==", email):
             raise ConflictError("Email is already registered", code="EMAIL_TAKEN")
 
-        display_name = f"{request.first_name.strip()} {request.last_name.strip()}".strip()
-        try:
-            created = self.firebase.create_user(email, request.password, display_name)
-        except ValueError as exc:
-            raise ConflictError(str(exc), code="EMAIL_TAKEN") from exc
-
-        user_id = created["user_id"]
+        first_name = request.first_name.strip()
+        last_name = request.last_name.strip()
+        # Must go through (409 EMAIL_TAKEN when the auth service has the email).
+        user_id = self.auth_service.create_user(
+            {
+                "email": email,
+                "first_name": first_name,
+                "last_name": last_name,
+                **auth_service_role(profile_role, custom_role_id),
+                "profile_completed": False,
+                "password": request.password,
+            }
+        )
         now = now_ist_iso()
         document = {
-            "first_name": request.first_name.strip(),
-            "last_name": request.last_name.strip(),
-            "name": display_name,
+            "first_name": first_name,
+            "last_name": last_name,
+            "name": f"{first_name} {last_name}".strip(),
             "email": email,
             "role": profile_role,
             "custom_role_id": custom_role_id,
             "email_verified": False,
             "phone_verified": False,
             "profile_completed": False,
+            "auth_source": AUTH_SOURCE,
             "created_by": created_by,
             "created_at": now,
             "updated_at": now,
@@ -361,24 +372,10 @@ class AccessService:
         try:
             self.firebase.set_document("users", user_id, document)
         except Exception:
-            self.firebase.delete_user(user_id)
-            raise
-        try:
-            # The password is only known now, so this one must go through.
-            self.auth_service.create_user(
-                {
-                    "legacy_uid": user_id,
-                    "email": email,
-                    "first_name": document["first_name"],
-                    "last_name": document["last_name"],
-                    **auth_service_role(profile_role, custom_role_id),
-                    "profile_completed": False,
-                    "password": request.password,
-                }
-            )
-        except AuthServiceCallError:
-            self.firebase.delete_document("users", user_id)
-            self.firebase.delete_user(user_id)
+            try:
+                self.auth_service.delete_user(user_id)
+            except AuthServiceCallError:
+                logger.exception("Could not remove auth service user %s after an error", user_id)
             raise
         logger.info("Super admin %s created staff user %s as %s", created_by, email, profile_role)
         return self._staff_user_item(user_id, document, {role_id: role.get("name")})

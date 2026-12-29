@@ -160,10 +160,10 @@ async def delete_staff_user(
     service: AccessService = Depends(get_access_service),
 ) -> dict:
     """
-    Remove an Admin or custom-role login from Firestore and Firebase Auth.
+    Remove an Admin or custom-role login: the auth service first, then Firestore.
 
-    A Super Admin account cannot be deleted. With the auth service on, the
-    account is deleted there first; if that fails nothing is deleted (502/504).
+    A Super Admin account cannot be deleted. If the auth service refuses,
+    nothing is deleted (502/503/504).
     """
     try:
         deleted = await run_sync(service.delete_staff_user, user_id, super_admin.user_id)

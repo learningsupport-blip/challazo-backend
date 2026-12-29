@@ -1219,16 +1219,19 @@ def test_deleting_firebase_student_also_deletes_in_auth_service_by_firestore_id(
     assert firebase.get_document("users", STUDENT_ID) is None
 
 
-def test_deleting_firebase_student_without_url_skips_auth_service(monkeypatch):
+def test_deleting_a_student_without_url_deletes_nothing(monkeypatch):
+    # The login only lives in the auth service, so it can't be left behind.
     monkeypatch.setenv("AUTH_SERVICE_URL", "")
     firebase = FakeFirebase()
     _student_with_team(firebase)
-    fake = FakeAuthClient()
 
-    UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
+    with pytest.raises(AuthServiceCallError) as exc:
+        UserService(firebase=firebase, auth_service=AuthServiceClient()).delete_student_account(
+            STUDENT_ID
+        )
 
-    assert fake.deleted == []
-    assert firebase.get_document("users", STUDENT_ID) is None
+    assert exc.value.code == "AUTH_SERVICE_DISABLED"
+    assert firebase.get_document("users", STUDENT_ID) is not None
 
 
 def test_student_not_in_auth_service_is_still_deleted():

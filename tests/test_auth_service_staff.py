@@ -1105,13 +1105,28 @@ def test_ten_digit_mobile():
     assert ten_digit_mobile(None) == ""
 
 
-def test_evaluator_delete_without_url_skips_a_firebase_evaluator(monkeypatch):
+def test_evaluator_delete_without_url_deletes_nothing(monkeypatch):
     monkeypatch.setenv("AUTH_SERVICE_URL", "")
     session = MagicMock()
     firebase, service = _user_service(AuthServiceClient(session=session))
     firebase.set_document("users", "eval-1", {"role": "evaluator"})
 
-    service.delete_evaluator_account("eval-1")
+    with pytest.raises(AuthServiceCallError) as exc:
+        service.delete_evaluator_account("eval-1")
 
+    assert exc.value.code == "AUTH_SERVICE_DISABLED"
     session.request.assert_not_called()
-    assert firebase.get_document("users", "eval-1") is None
+    assert firebase.get_document("users", "eval-1") is not None
+
+
+def test_staff_delete_no_longer_touches_firebase_auth():
+    client = RecordingClient()
+    firebase, service = _staff_service(client)
+    firebase.set_document("users", "staff-1", {"role": "custom", "email": "s@x.com"})
+    firebase.delete_user = MagicMock()
+
+    assert service.delete_staff_user("staff-1", "super-1") is True
+
+    assert client.calls == [("delete_user", "staff-1")]
+    firebase.delete_user.assert_not_called()
+    assert firebase.get_document("users", "staff-1") is None

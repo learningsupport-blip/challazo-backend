@@ -435,7 +435,7 @@ class AccessService:
 
     def delete_staff_user(self, user_id: str, deleted_by: str) -> bool:
         """
-        Delete an Admin or custom-role account from Firestore and Firebase Auth.
+        Delete an Admin or custom-role account from the auth service, then Firestore.
 
         Returns False when there is no such staff user. A Super Admin account
         cannot be deleted.
@@ -448,10 +448,8 @@ class AccessService:
                 "A Super Admin account cannot be deleted",
                 code="SUPER_ADMIN_DELETE_LOCKED",
             )
-        if self.auth_service.enabled or existing.get("auth_source") == "auth_service":
-            # First, so a failure leaves the account in both places.
-            self.auth_service.delete_user(user_id)
-        self.firebase.delete_user(user_id)
+        # First, so a failure leaves the account in both places.
+        self.auth_service.delete_user(user_id)
         self.firebase.delete_document("users", user_id)
         logger.info("Super admin %s deleted staff user %s", deleted_by, user_id)
         return True

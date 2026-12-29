@@ -292,10 +292,9 @@ async def delete_evaluator(
     """
     Super Admin removes an evaluator from Evaluator Management.
 
-    Deletes the Firestore profile and the Firebase Auth login. Assigned
-    submissions are left in place and become unassigned. With the auth
-    service on, the evaluator is deleted there first; if that fails nothing
-    is deleted (502/504).
+    Deletes the login in the auth service, then the Firestore profile. If the
+    auth service refuses, nothing is deleted (502/503/504). Assigned
+    submissions are left in place and become unassigned.
     """
     _ = super_admin
     try:
@@ -420,11 +419,9 @@ async def delete_student(
     """
     Super Admin removes a student from Student Management.
 
-    Deletes the Firestore profile and the Firebase Auth login. The student
-    cannot sign in again with that account.
-
-    A student from the auth service is deleted there first. When that fails
-    nothing is deleted: 503 AUTH_SERVICE_DISABLED, 502 AUTH_SERVICE_UNAVAILABLE,
+    Deletes the login in the auth service, then the Firestore profile. The
+    student cannot sign in again with that account. When the auth service
+    refuses, nothing is deleted: 503 AUTH_SERVICE_DISABLED, 502 AUTH_SERVICE_UNAVAILABLE,
     504 AUTH_SERVICE_TIMEOUT or 502 AUTH_SERVICE_DELETE_FAILED.
     """
     _ = super_admin

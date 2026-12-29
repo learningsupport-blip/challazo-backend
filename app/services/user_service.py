@@ -453,16 +453,14 @@ class UserService:
 
     def delete_student_account(self, user_id: str) -> None:
         """
-        Remove a student from Firestore and Firebase Auth.
+        Remove a student from the auth service, then from Firestore.
 
         Also drops their round enrollments and takes them off team rosters so
         the seat is free. Submissions already made stay on the hackathon.
 
-        When the auth service is set up, the student is deleted there first,
-        by the same id (the ``legacy_uid`` of a migrated user). Not being in
-        the auth service is fine. Any other failure raises AuthServiceCallError
-        and nothing here is touched, as does a student who signed up through
-        the auth service while it is not set up.
+        The auth service is called first, by the same id (the ``legacy_uid``
+        of a migrated user). Not being there is fine. Any other failure raises
+        AuthServiceCallError and nothing here is touched.
         """
         user = self.get_user(user_id)
         if not user:
@@ -472,8 +470,7 @@ class UserService:
                 "Only a student can be deleted from Student Management",
                 code="NOT_A_STUDENT",
             )
-        if self.auth_service.enabled or user.get("auth_source") == "auth_service":
-            self.auth_service.delete_user(user_id)
+        self.auth_service.delete_user(user_id)
         self._detach_student(user_id)
         self.delete_user(user_id)
 
@@ -486,7 +483,7 @@ class UserService:
 
     def delete_evaluator_account(self, user_id: str) -> None:
         """
-        Remove an evaluator from Firestore and Firebase Auth.
+        Remove an evaluator from the auth service, then from Firestore.
 
         Submissions they were assigned are unassigned so another evaluator can
         take them. Their id is also taken off each hackathon's evaluator list.
@@ -503,8 +500,7 @@ class UserService:
                 "Only an evaluator can be deleted from Evaluator Management",
                 code="NOT_AN_EVALUATOR",
             )
-        if self.auth_service.enabled or user.get("auth_source") == "auth_service":
-            self.auth_service.delete_user(user_id)
+        self.auth_service.delete_user(user_id)
         self._detach_evaluator(user_id)
         self.delete_user(user_id)
 
@@ -573,18 +569,9 @@ class UserService:
             )
 
     def delete_user(self, user_id: str) -> bool:
-        """
-        Delete user from Firestore and Firebase Auth
-
-        Args:
-            user_id: User ID
-
-        Returns:
-            True if successful
-        """
+        """Delete the user's Firestore document. The login lives in the auth service."""
         self.firebase.delete_document("users", user_id)
-        self.firebase.delete_user(user_id)
-        logger.info(f"User deleted: {user_id}")
+        logger.info("User deleted: %s", user_id)
         return True
 
     def update_own_profile(

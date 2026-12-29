@@ -397,9 +397,23 @@ def test_update_staff_user_changes_name_and_role():
     assert restored["custom_role_id"] is None
 
 
-def test_delete_staff_user_removes_firestore_and_auth():
+class RecordingAuthService:
+    """Records the auth service calls a staff create and delete make."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    def create_user(self, user):
+        return {}
+
+    def delete_user(self, user_id):
+        self.deleted.append(user_id)
+
+
+def test_delete_staff_user_removes_the_auth_service_login_and_firestore():
     firebase = FakeFirebase()
-    service = AccessService(firebase=firebase)
+    auth = RecordingAuthService()
+    service = AccessService(firebase=firebase, auth_service=auth)
     service.seed_builtin_admin_role()
     created = service.create_staff_user(
         StaffUserCreateRequest(
@@ -412,8 +426,8 @@ def test_delete_staff_user_removes_firestore_and_auth():
         created_by="super-1",
     )
     assert service.delete_staff_user(created["id"], "super-1") is True
+    assert auth.deleted == [created["id"]]
     assert firebase.get_document("users", created["id"]) is None
-    assert firebase.get_user_by_email("ada@challazo.com") is None
     assert service.delete_staff_user(created["id"], "super-1") is False
 
 

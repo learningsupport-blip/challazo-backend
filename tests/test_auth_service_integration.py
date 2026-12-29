@@ -416,6 +416,7 @@ def test_pending_evaluator_login_is_refused_by_the_auth_service():
 
 
 EVALUATOR_ID = "7d3f1c2e-0b4a-4c1d-9e8f-123456789abc"
+EMAIL_TAKEN_BODY = b'{"detail":{"code":"EMAIL_TAKEN","message":"Email already exists"}}'
 
 
 def _evaluator_signup_reply():
@@ -506,7 +507,7 @@ def test_evaluator_signup_retry_after_email_taken_is_a_success():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
         status_code=409,
-        body=b'{"detail":{"code":"EMAIL_TAKEN","message":"An account with this email already exists"}}',
+        body=EMAIL_TAKEN_BODY,
         content_type="application/json",
     )
     firebase = FakeFirebase()
@@ -532,7 +533,7 @@ def test_email_taken_by_anyone_else_is_passed_on():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(
         status_code=409,
-        body=b'{"detail":{"code":"EMAIL_TAKEN","message":"An account with this email already exists"}}',
+        body=EMAIL_TAKEN_BODY,
         content_type="application/json",
     )
     firebase = FakeFirebase()
@@ -730,7 +731,7 @@ def _authenticate(token, firebase, fake):
             side_effect=lambda firebase: AuthMirrorService(firebase=firebase, client=fake),
         ),
     ):
-        return auth_middleware._authenticate_token(token, MagicMock(), user_service)
+        return auth_middleware._authenticate_token(token, user_service)
 
 
 def test_auth_service_token_builds_current_user_from_internal_api():
@@ -892,33 +893,26 @@ def test_unknown_auth_service_user_is_404():
     assert exc.value.status_code == 404
 
 
-def test_firebase_token_still_uses_firebase_even_with_auth_service_on():
-    firebase = MagicMock()
-    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
+def test_firebase_token_is_refused():
     user_service = MagicMock()
-    user_service.get_user.return_value = {"email": "f@b.com", "role": "student", "name": "F"}
     verifier = MagicMock()
     token = jwt.encode(
         {"iss": "https://securetoken.google.com/proj", "sub": "fb-1"},
         "test-key-long-enough-for-hs256-ok",
         algorithm="HS256",
     )
-    with patch.object(auth_middleware, "default_verifier", return_value=verifier):
-        user = auth_middleware._authenticate_token(token, firebase, user_service)
-    assert user.user_id == "fb-1"
-    firebase.verify_auth_token.assert_called_once_with(token, check_revoked=True)
+    with (
+        patch.object(auth_middleware, "default_verifier", return_value=verifier),
+        pytest.raises(HTTPException) as exc,
+    ):
+        auth_middleware._authenticate_token(token, user_service)
+    assert exc.value.status_code == 401
     verifier.verify.assert_not_called()
+    user_service.get_user.assert_not_called()
 
 
-def test_firebase_flow_unchanged_when_switch_off_and_url_empty(monkeypatch):
+def test_old_routes_still_answer_when_switch_off_and_url_empty(monkeypatch):
     monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    firebase = MagicMock()
-    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
-    user_service = MagicMock()
-    user_service.get_user.return_value = {"email": "f@b.com", "role": "admin", "name": "F"}
-    user = auth_middleware._authenticate_token("aaa.bbb.ccc", firebase, user_service)
-    assert user.role == "admin"
-
     app.dependency_overrides[get_app_settings_service] = lambda: AppSettingsService(
         firebase=FakeFirebase()
     )

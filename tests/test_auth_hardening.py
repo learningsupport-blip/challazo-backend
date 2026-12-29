@@ -1,13 +1,13 @@
 """Phase 5: auth hardening — revoke check, CSRF (env-gated), change-password."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.middleware import auth_middleware
-from app.models.user_model import ChangePasswordRequest, CurrentUser
+from app.models.user_model import ChangePasswordRequest
 from app.utils.auth_cookies import (
     AUTH_COOKIE_NAME,
     CSRF_COOKIE_NAME,
@@ -131,33 +131,13 @@ def test_verify_auth_token_accepts_session_cookie_or_id_token():
         service.verify_auth_token("old.session.cookie")
 
 
-def test_authenticate_token_passes_check_revoked_true():
-    firebase = MagicMock()
-    firebase.verify_auth_token.return_value = {"uid": "u1"}
+def test_firebase_token_is_refused():
     user_service = MagicMock()
-    user_service.get_user.return_value = {
-        "email": "a@b.com",
-        "role": "student",
-        "name": "A",
-        "approval_status": "approved",
-    }
+    with pytest.raises(HTTPException) as exc:
+        auth_middleware._authenticate_token("aaa.bbb.ccc", user_service)
 
-    with (
-        patch.object(auth_middleware, "FirebaseService", return_value=firebase),
-        patch.object(auth_middleware, "UserService", return_value=user_service),
-        patch.object(
-            auth_middleware.RegistrationService,
-            "resolve_approval_status",
-            return_value="approved",
-        ),
-    ):
-        # Valid JWT shape (3 segments); payload unused when project id unset.
-        token = "aaa.bbb.ccc"
-        user = auth_middleware._authenticate_token(token)
-
-    firebase.verify_auth_token.assert_called_once_with(token, check_revoked=True)
-    assert isinstance(user, CurrentUser)
-    assert user.user_id == "u1"
+    assert exc.value.status_code == 401
+    user_service.get_user.assert_not_called()
 
 
 def test_change_password_request_current_password_optional():

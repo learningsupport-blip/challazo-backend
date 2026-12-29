@@ -245,10 +245,10 @@ Shared collections and Gemini/GCS clients live on `SubmissionServiceBase`.
 
 1. Cookie first, then Bearer header.
 2. If the token came from the cookie and the method is mutating, require `X-CSRF-Token` matching the CSRF cookie (`CSRF_PROTECTION`).
-3. Verify JWT (shape + project `aud`, then Admin SDK).
-4. Load `users/{uid}`. A valid Firebase token **without** a Firestore user → 404.
+3. Verify the auth service JWT (RS256 against its JWKS); anything else is 401.
+4. Load the mirror `users/{id}` (filled from `GET /internal/users/{id}` when missing).
 
-A token whose `iss` is `AUTH_SERVICE_ISSUER` comes from challazo-auth-service instead. It is checked as RS256 against the auth service JWKS (cached, reloaded on an unknown `kid`), then the user is read from the Firestore mirror `users/{id}`, filled from `GET /internal/users/{id}` when missing or older than the token. Students and staff are accepted; a staff user's role, permissions, approval and profile come from Firestore, not the token (the mirror writes them only when it creates the doc). A staff token without `legacy_uid` whose email belongs to a Firebase account's doc gets `409 AUTH_SERVICE_NOT_LINKED`. When the token has a `legacy_uid` claim (a user migrated from Firebase), that is the user id instead of `sub`, so `users/{legacy_uid}` and everything keyed by it still belong to them. Both kinds are accepted whatever the switch says. `CurrentUser` has the same fields for both.
+Only tokens whose `iss` is `AUTH_SERVICE_ISSUER` (challazo-auth-service) are accepted; a Firebase token is 401. It is checked as RS256 against the auth service JWKS (cached, reloaded on an unknown `kid`), then the user is read from the Firestore mirror `users/{id}`, filled from `GET /internal/users/{id}` when missing or older than the token. Students and staff are accepted; a staff user's role, permissions, approval and profile come from Firestore, not the token (the mirror writes them only when it creates the doc). A staff token without `legacy_uid` whose email belongs to a Firebase account's doc gets `409 AUTH_SERVICE_NOT_LINKED`. When the token has a `legacy_uid` claim (a user migrated from Firebase), that is the user id instead of `sub`, so `users/{legacy_uid}` and everything keyed by it still belong to them.
 
 | Dependency | Rule |
 |------------|------|

@@ -154,6 +154,20 @@ def test_create_user_without_an_id_in_the_answer_fails():
     assert exc.value.code == "AUTH_SERVICE_SYNC_FAILED"
 
 
+def test_fetch_user_by_email_sends_the_email_and_handles_unknown():
+    session = MagicMock()
+    session.get.return_value = _reply(200, body={"id": STAFF_ID, "email": "a@x.com"})
+    client = AuthServiceClient(session=session)
+
+    assert client.fetch_user_by_email("a@x.com") == {"id": STAFF_ID, "email": "a@x.com"}
+    call = session.get.call_args
+    assert call.args == (f"{AUTH_URL}/internal/users/by-email",)
+    assert call.kwargs["params"] == {"email": "a@x.com"}
+
+    session.get.return_value = _reply(404, "USER_NOT_FOUND")
+    assert client.fetch_user_by_email("b@x.com") is None
+
+
 def test_create_user_email_taken_is_a_409():
     client = AuthServiceClient(session=_session(_reply(409, "EMAIL_TAKEN")))
 

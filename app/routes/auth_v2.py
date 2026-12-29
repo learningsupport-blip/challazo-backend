@@ -185,8 +185,9 @@ def _evaluator_signup_answer(
     (it has the employee ID and mobile); if that fails, the answer itself is
     saved. When nothing can be saved, 502 EVALUATOR_NOT_SAVED asks the user to
     try again. The retry then gets 409 EMAIL_TAKEN from the auth service; that
-    is a success when the pending evaluator is already in Firestore. None
-    means: send the auth service's answer on as it is.
+    is a success when the email belongs to a pending evaluator (in Firestore,
+    or looked up by email in the auth service and mirrored now). None means:
+    send the auth service's answer on as it is.
     """
     if 200 <= forwarded.status_code < 300 and isinstance(payload, dict):
         if _mirror_new_evaluator(mirror, payload):
@@ -244,9 +245,27 @@ def _mirror_new_evaluator(mirror: AuthMirrorService, payload: dict[str, Any]) ->
 
 def _pending_evaluator(mirror: AuthMirrorService, email: str) -> dict[str, Any] | None:
     for doc in mirror.firebase.query_collection("users", "email", "==", email):
-        if doc.get("role") == "evaluator" and doc.get("approval_status") == "pending":
+        if _is_pending_evaluator(doc):
             return doc
-    return None
+    try:
+        remote = mirror.client.fetch_user_by_email(email)
+        if not remote or not _is_pending_evaluator(remote):
+            return None
+        saved = mirror.save(remote)
+    except Exception:
+        logger.exception("Could not mirror the pending evaluator on a sign-up retry")
+        return None
+    if not saved:
+        return None
+    return {**saved, "name": saved.get("name") or _full_name(remote)}
+
+
+def _is_pending_evaluator(user: dict[str, Any]) -> bool:
+    return user.get("role") == "evaluator" and user.get("approval_status") == "pending"
+
+
+def _full_name(user: dict[str, Any]) -> str:
+    return f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
 
 
 def _request_email(body: bytes) -> str:

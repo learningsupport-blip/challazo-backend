@@ -111,9 +111,17 @@ class AuthServiceClient:
 
     def fetch_user(self, user_id: str) -> dict[str, Any] | None:
         """``GET /internal/users/{id}`` (auth service id or legacy_uid). None when unknown."""
+        return self._get_user(f"/internal/users/{user_id}")
+
+    def fetch_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """``GET /internal/users/by-email``. None when unknown."""
+        return self._get_user("/internal/users/by-email", params={"email": email})
+
+    def _get_user(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any] | None:
         try:
             response = self.session.get(
-                f"{auth_service_url()}/internal/users/{user_id}",
+                f"{auth_service_url()}{path}",
+                params=params,
                 headers=self._internal_headers(),
                 timeout=INTERNAL_TIMEOUT,
             )

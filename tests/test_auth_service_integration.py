@@ -128,6 +128,7 @@ class FakeAuthClient(AuthServiceClient):
         self.users = users or {}
         self.jwks_calls = 0
         self.user_calls: list[str] = []
+        self.email_calls: list[str] = []
         self.forwarded: list[dict] = []
         self.reply = ForwardedResponse(status_code=200, body=b"{}", content_type="application/json")
         self.pushed: list[tuple[str, dict]] = []
@@ -143,6 +144,10 @@ class FakeAuthClient(AuthServiceClient):
     def fetch_user(self, user_id):
         self.user_calls.append(user_id)
         return self.users.get(user_id)
+
+    def fetch_user_by_email(self, email):
+        self.email_calls.append(email)
+        return next((u for u in self.users.values() if u.get("email") == email), None)
 
     def forward(self, method, path, *, params=None, body=None, headers=None):
         self.forwarded.append(
@@ -387,8 +392,8 @@ def _evaluator_signup_reply():
     )
 
 
-def _remote_evaluator():
-    return {
+def _remote_evaluator(**overrides):
+    user = {
         "id": EVALUATOR_ID,
         "legacy_uid": None,
         "first_name": "Ravi",
@@ -400,6 +405,8 @@ def _remote_evaluator():
         "mobile_number": "9876543210",
         "profile_completed": True,
     }
+    user.update(overrides)
+    return user
 
 
 def _evaluator_signup(fake, firebase):
@@ -477,6 +484,39 @@ def test_evaluator_signup_retry_after_email_taken_is_a_success():
     assert response.status_code == 200
     assert response.json()["user_id"] == EVALUATOR_ID
     assert response.json()["approval_status"] == "pending"
+
+
+def test_evaluator_signup_retry_finds_the_evaluator_by_email():
+    # The first try saved nothing in Firestore; the auth service has the evaluator.
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator()})
+    fake.reply = ForwardedResponse(
+        status_code=409, body=EMAIL_TAKEN_BODY, content_type="application/json"
+    )
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == EVALUATOR_ID
+    assert response.json()["name"] == "Ravi Kumar"
+    assert fake.email_calls == ["ravi@nxtwave.co.in"]
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+
+
+def test_email_taken_by_an_approved_evaluator_is_passed_on():
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator(approval_status="approved")})
+    fake.reply = ForwardedResponse(
+        status_code=409, body=EMAIL_TAKEN_BODY, content_type="application/json"
+    )
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EMAIL_TAKEN"
+    assert firebase.get_document("users", EVALUATOR_ID) is None
 
 
 def test_email_taken_by_anyone_else_is_passed_on():

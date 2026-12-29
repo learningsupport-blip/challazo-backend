@@ -15,7 +15,6 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.dependencies import (
-    get_app_settings_service,
     get_product_service,
     get_university_service,
     get_user_service,
@@ -28,7 +27,6 @@ from app.models.product_model import ProductCreateRequest, ProductUpdateRequest
 from app.models.university_model import BatchCreateRequest, UniversityCreateRequest
 from app.models.user_model import CurrentUser
 from app.routes import auth_v2
-from app.services.app_settings_service import AppSettingsService
 from app.services.auth_mirror_service import AuthMirrorService, plain_id
 from app.services.auth_service_client import (
     AuthServiceCallError,
@@ -178,56 +176,6 @@ def _set_cookies(response) -> dict[str, SimpleCookie]:
         for name, morsel in parsed.items():
             cookies[name] = morsel
     return cookies
-
-
-# ----- switch ----------------------------------------------------------------
-
-
-def test_switch_is_off_by_default():
-    service = AppSettingsService(firebase=FakeFirebase())
-    setting = service.get_auth_service_setting()
-    assert setting["use_auth_service"] is False
-    assert setting["auth_service_configured"] is True
-    assert service.use_auth_service() is False
-
-
-def test_switch_cannot_turn_on_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    service = AppSettingsService(firebase=FakeFirebase())
-    with pytest.raises(AppError) as exc:
-        service.set_auth_service_setting(True, "super-1")
-    assert exc.value.code == "AUTH_SERVICE_NOT_CONFIGURED"
-    # Turning it off is always allowed.
-    assert service.set_auth_service_setting(False, "super-1")["use_auth_service"] is False
-
-
-def test_switch_on_and_public_auth_mode(monkeypatch):
-    service = AppSettingsService(firebase=FakeFirebase())
-    saved = service.set_auth_service_setting(True, "super-1")
-    assert saved["use_auth_service"] is True
-    assert saved["updated_by"] == "super-1"
-
-    app.dependency_overrides[get_app_settings_service] = lambda: service
-    client = TestClient(app)
-    assert client.get("/auth-mode").json() == {"use_auth_service": True}
-
-    # The URL going away turns the frontend back to the old login.
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    assert client.get("/auth-mode").json() == {"use_auth_service": False}
-
-
-def test_super_admin_settings_route_refuses_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    service = AppSettingsService(firebase=FakeFirebase())
-    app.dependency_overrides[get_app_settings_service] = lambda: service
-    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
-        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
-    )
-    client = TestClient(app)
-    response = client.put("/super-admin/settings/auth-service", json={"use_auth_service": True})
-    assert response.status_code == 400
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
-    assert client.get("/super-admin/settings/auth-service").json()["use_auth_service"] is False
 
 
 # ----- forwarding ------------------------------------------------------------

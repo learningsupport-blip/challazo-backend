@@ -276,6 +276,12 @@ Email codes (staff profile, account verification) use `verification_sessions`. O
 
 Change password and forgot password are on the auth service (`/auth-v2/change-password`, `/auth-v2/forgot-password/*`). This backend keeps no passwords.
 
+### Auth service
+
+challazo-auth-service is the only login. The SPA signs students and staff up and in through `/auth-v2/{path}`, which `routes/auth_v2.py` forwards to `AUTH_SERVICE_URL/auth/{path}` (`/auth-v2/profile/*` is refused with `404 NOT_FOUND`: the staff profile is this backend's `/auth/profile/*`). The refresh cookie is re-issued under `Path=/` (the deployed SPA calls the backend through `/api/*`, so a narrower path would never be sent back; logout also clears the old `Path=/auth-v2` cookie); a forwarded `access_token` also sets the normal `access_token` and `csrf_token` cookies. After login, register complete and student profile complete the user is mirrored to `users/{id}` (`auth_source: "auth_service"`). Evaluator sign-up has no token: the pending evaluator is mirrored from the answer's `user_id` (`502 EVALUATOR_NOT_SAVED` if that fails; a retry's `409 EMAIL_TAKEN` for a pending evaluator already in Firestore is a success). Products, universities and batches stay owned here; `ProductService` and `UniversityService` send each change to the auth service `/internal/catalog/*` (best effort), and `POST /admin/auth-service/sync-catalog` sends the full lists. Deleting a student, an evaluator or a staff user calls `DELETE /internal/users/{id}` first with the Firestore id (`404 USER_NOT_FOUND` = not there, go on); if that fails, Firestore is left untouched and the route answers with the error (see the README).
+
+Staff and roles are owned here too. `AccessService` and `UserService` write Firestore, then call the auth service's internal API through `AuthServiceClient`: role create/update/rename/delete, staff name or role changes and an Admin's name change are best effort (`push_role`, `rename_role`, `remove_role`, `try_update_user`: logged on failure). Approving an evaluator (`PATCH /internal/users/{id}`, before Firestore), creating a staff user (`POST /internal/users`, with the password and no `legacy_uid`, before Firestore; `users/{id}` uses the id it returns), deleting a staff user or an evaluator (`DELETE /internal/users/{id}`, before Firestore) and the staff first-login profile (`PATCH /internal/users/{id}`, before Firestore) must go through: they raise `AuthServiceCallError` (502/504) and nothing changes. A user the auth service doesn't have (`404 USER_NOT_FOUND`) is skipped. `POST /admin/auth-service/sync-roles` sends every custom role to `POST /internal/roles/sync`; the user migration script sends the catalog, then the roles, then the users.
+
 ---
 
 ## 8. Data stores
@@ -307,7 +313,7 @@ Change password and forgot password are on the auth service (`/auth-v2/change-pa
 | `evaluation_requirements` | requirement id | Rubric / form fields |
 | `ai_evaluation_prompts` | prompt key | Gemini prompt templates |
 | `ai_evaluation_metric_scoring` | scoring id | Metric scoring config |
-| `app_settings` | `security`, `registration`, `auth_service` | Profile Password, email/mobile OTP toggles, and the auth service switch |
+| `app_settings` | `security`, `registration` | Profile Password and email/mobile OTP toggles (an old `auth_service` doc from the removed switch is ignored) |
 | `mail` | message id | Optional Trigger Email queue |
 
 Firestore is not schema-enforced. Pydantic models validate **API** payloads; stored docs are dicts.

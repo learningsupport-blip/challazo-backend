@@ -22,9 +22,7 @@ import requests  # type: ignore[import-untyped]
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
-from app.dependencies import get_app_settings_service, get_firebase
-from app.models.settings_model import AuthModeResponse
-from app.services.app_settings_service import AppSettingsService
+from app.dependencies import get_firebase
 from app.services.auth_mirror_service import AuthMirrorService, challazo_user_id
 from app.services.auth_service_client import (
     AuthServiceClient,
@@ -46,7 +44,6 @@ from app.utils.auth_cookies import (
 
 logger = logging.getLogger(__name__)
 
-mode_router = APIRouter(tags=["auth-v2"])
 router = APIRouter(prefix="/auth-v2", tags=["auth-v2"])
 
 PROXY_PREFIX = "/auth-v2"
@@ -76,19 +73,6 @@ def get_auth_service_client() -> AuthServiceClient:
 
 def get_auth_mirror(request: Request) -> AuthMirrorService:
     return AuthMirrorService(firebase=get_firebase(request))
-
-
-@mode_router.get("/auth-mode", response_model=AuthModeResponse)
-async def auth_mode(
-    service: AppSettingsService = Depends(get_app_settings_service),
-) -> AuthModeResponse:
-    """
-    Read on startup, no login needed.
-
-    ``use_auth_service: true`` means sign-up and login go through ``/auth-v2/*``.
-    Otherwise use the existing ``/auth/*`` routes.
-    """
-    return AuthModeResponse(use_auth_service=await run_sync(service.use_auth_service))
 
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

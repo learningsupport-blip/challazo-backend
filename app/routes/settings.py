@@ -28,8 +28,6 @@ from app.exceptions import AppError
 from app.middleware.auth_middleware import get_super_admin_user
 from app.models.settings_model import (
     AppSettingsResponse,
-    AuthServiceSettingResponse,
-    AuthServiceSettingUpdate,
     ChangeProfilePasswordRequest,
     DeleteHackathonRequest,
     DeleteHackathonResponse,
@@ -258,37 +256,6 @@ async def release_registration_verification(
             detail="Failed to send verification",
         ) from exc
     return RegistrationStatusResponse(**saved)
-
-
-@router.get("/auth-service", response_model=AuthServiceSettingResponse)
-async def get_auth_service_setting(
-    super_admin: CurrentUser = Depends(get_super_admin_user),
-    service: AppSettingsService = Depends(get_app_settings_service),
-) -> AuthServiceSettingResponse:
-    """Whether the frontend uses the new auth service for students."""
-    _ = super_admin
-    payload = await run_sync(service.get_auth_service_setting)
-    return AuthServiceSettingResponse(**payload)
-
-
-@router.put("/auth-service", response_model=AuthServiceSettingResponse)
-async def update_auth_service_setting(
-    request: AuthServiceSettingUpdate,
-    super_admin: CurrentUser = Depends(get_super_admin_user),
-    service: AppSettingsService = Depends(get_app_settings_service),
-) -> AuthServiceSettingResponse:
-    """
-    Switch the frontend between the current login and the auth service.
-
-    ``400 AUTH_SERVICE_NOT_CONFIGURED`` when turning it on while
-    ``AUTH_SERVICE_URL`` is empty. Both kinds of token keep working either way.
-    """
-    saved = await run_sync(
-        service.set_auth_service_setting,
-        request.use_auth_service,
-        super_admin.user_id,
-    )
-    return AuthServiceSettingResponse(**saved)
 
 
 @router.get("/hackathons", response_model=list[HackathonDeleteListItem])

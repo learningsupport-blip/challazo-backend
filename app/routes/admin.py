@@ -314,12 +314,15 @@ async def approve_evaluator(
     """
     Approve a pending evaluator registration.
 
-    Approving an approved evaluator is fine: it sends the approval to the
-    auth service again.
+    The auth service gets the approval first: its login is what lets the
+    evaluator in. If it refuses, nothing changes (502/504). Approving an
+    approved evaluator is fine: it sends the approval again.
     """
     try:
         updated_user = await run_sync(user_service.approve_evaluator, user_id)
         return user_service.to_user_response(user_id, updated_user)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     except AppError:
         raise
     except ValueError as e:

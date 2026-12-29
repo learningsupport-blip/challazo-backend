@@ -20,7 +20,11 @@ from app.dependencies import (
 )
 from app.exceptions import BadRequestError, ConflictError, InfrastructureError, NotFoundError
 from app.main import app
-from app.middleware.auth_middleware import get_current_user, get_super_admin_user
+from app.middleware.auth_middleware import (
+    get_admin_user,
+    get_current_user,
+    get_super_admin_user,
+)
 from app.models.access_model import (
     RoleCreateRequest,
     RoleUpdateRequest,
@@ -140,6 +144,23 @@ def test_create_user_posts_with_secret():
     assert args == ("POST", f"{AUTH_URL}/internal/users")
     assert body == {"legacy_uid": "u1", "email": "a@x.com"}
     assert headers["X-Internal-Secret"] == "test-secret"
+
+
+def test_create_user_returns_the_created_user():
+    reply = _reply(201, body={"id": "3f2c-auth-id", "email": "a@x.com", "role": "admin"})
+    created = AuthServiceClient(session=_session(reply)).create_user({"email": "a@x.com"})
+    assert created == {"id": "3f2c-auth-id", "email": "a@x.com", "role": "admin"}
+
+
+def test_create_user_email_taken_is_a_409():
+    client = AuthServiceClient(session=_session(_reply(409, "EMAIL_TAKEN")))
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        client.create_user({"email": "a@x.com"})
+
+    assert exc.value.status_code == 409
+    assert exc.value.code == "EMAIL_TAKEN"
+    assert exc.value.detail == "This email is already used by another account"
 
 
 def test_update_user_patches_and_skips_unknown_user():
@@ -595,18 +616,34 @@ def test_approving_an_evaluator_is_pushed_and_can_be_repeated():
     service.approve_evaluator("eval-1")
 
     assert client.calls == [
-        ("try_update_user", "eval-1", {"approval_status": "approved"}),
-        ("try_update_user", "eval-1", {"approval_status": "approved"}),
+        ("update_user", "eval-1", {"approval_status": "approved"}),
+        ("update_user", "eval-1", {"approval_status": "approved"}),
     ]
 
 
-def test_approval_is_saved_when_the_push_fails():
+def test_failed_approval_push_keeps_the_evaluator_pending():
+    # The auth service login is what lets the evaluator in, so it must agree.
     firebase, service = _user_service(AuthServiceClient(session=_session(requests.Timeout())))
     firebase.set_document("users", "eval-1", {"role": "evaluator", "approval_status": "pending"})
 
-    service.approve_evaluator("eval-1")
+    with pytest.raises(AuthServiceCallError) as exc:
+        service.approve_evaluator("eval-1")
 
-    assert firebase.get_document("users", "eval-1")["approval_status"] == "approved"
+    assert exc.value.status_code == 504
+    assert firebase.get_document("users", "eval-1")["approval_status"] == "pending"
+
+
+def test_approve_route_returns_the_auth_service_error():
+    firebase, service = _user_service(RecordingClient(error=_down()))
+    firebase.set_document("users", "eval-1", {"role": "evaluator", "approval_status": "pending"})
+    app.dependency_overrides[get_admin_user] = _super_admin
+    app.dependency_overrides[get_user_service] = lambda: service
+
+    response = TestClient(app).post("/admin/evaluators/eval-1/approve")
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
+    assert firebase.get_document("users", "eval-1")["approval_status"] == "pending"
 
 
 def test_admin_name_change_is_pushed_as_first_and_last_name():

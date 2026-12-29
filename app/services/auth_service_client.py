@@ -34,8 +34,9 @@ USER_IMPORT_BATCH_SIZE = 500
 
 CATALOG_KINDS = ("products", "universities", "batches")
 
-# 409s from PATCH /internal/users the user can fix: passed on as 409, not 502.
+# 409s from POST / PATCH /internal/users the user can fix: passed on as 409, not 502.
 TAKEN_MESSAGES = {
+    "EMAIL_TAKEN": "This email is already used by another account",
     "PHONE_TAKEN": "This mobile number is already used by another account",
     "EMPLOYEE_ID_TAKEN": "This employee ID is already used by another account",
 }
@@ -219,10 +220,19 @@ class AuthServiceClient:
     # AuthServiceCallError; the push_* / try_* calls only log. Nothing is sent
     # while AUTH_SERVICE_URL is empty.
 
-    def create_user(self, user: dict[str, Any]) -> None:
-        """``POST /internal/users``. The body may hold a password: never logged."""
-        if self.enabled:
-            self._must("POST", "/internal/users", user)
+    def create_user(self, user: dict[str, Any]) -> dict[str, Any]:
+        """
+        ``POST /internal/users``; returns the created user (with its ``id``).
+        The body may hold a password: never logged.
+        """
+        if not self.enabled:
+            return {}
+        response = self._must("POST", "/internal/users", user)
+        try:
+            created = response.json()
+        except ValueError:
+            return {}
+        return created if isinstance(created, dict) else {}
 
     def update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """``PATCH /internal/users/{id}``. A user the auth service doesn't have is skipped."""
@@ -288,14 +298,14 @@ class AuthServiceClient:
         body: dict[str, Any] | None,
         *,
         missing_ok: bool = False,
-    ) -> None:
+    ) -> requests.Response:
         response = self._internal_call(method, path, body)
         if response.status_code < 300:
-            return
+            return response
         remote_code = _error_code(response)
         if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
             logger.info("%s %s: the auth service has no such user", method, path)
-            return
+            return response
         if response.status_code == 409 and remote_code in TAKEN_MESSAGES:
             logger.info("%s %s: the auth service answered 409 %s", method, path, remote_code)
             raise AuthServiceCallError(

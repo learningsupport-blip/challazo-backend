@@ -432,9 +432,10 @@ class UserService:
         """
         Approve a pending evaluator account.
 
-        The approval is then sent to the auth service. A failure there is only
-        logged; approving again sends it again, so an approved evaluator is
-        accepted too.
+        The auth service is told first, since its login is the one that lets
+        the evaluator in. If it refuses, AuthServiceCallError is raised and
+        Firestore is not changed. An approved evaluator is accepted too, so a
+        retry sends it again.
         """
         user_data = self.get_user(user_id)
         if not user_data:
@@ -442,9 +443,9 @@ class UserService:
         if user_data.get("role") != "evaluator":
             raise ValueError("User is not an evaluator")
 
+        self.auth_service.update_user(user_id, {"approval_status": "approved"})
         if user_data.get("approval_status") != "approved":
             self.update_user(user_id, {"approval_status": "approved"})
-        self.auth_service.try_update_user(user_id, {"approval_status": "approved"})
         updated = self.get_user(user_id)
         if not updated:
             raise InfrastructureError("Failed to load updated evaluator profile")

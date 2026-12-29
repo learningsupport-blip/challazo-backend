@@ -415,6 +415,139 @@ def test_pending_evaluator_login_is_refused_by_the_auth_service():
     mirror.sync_user.assert_not_called()
 
 
+EVALUATOR_ID = "7d3f1c2e-0b4a-4c1d-9e8f-123456789abc"
+
+
+def _evaluator_signup_reply():
+    return ForwardedResponse(
+        status_code=200,
+        body=json.dumps(
+            {
+                "user_id": EVALUATOR_ID,
+                "email": "ravi@nxtwave.co.in",
+                "name": "Ravi Kumar",
+                "role": "evaluator",
+                "approval_status": "pending",
+                "access_token": None,
+                "message": "Evaluator registration submitted.",
+            }
+        ).encode(),
+        content_type="application/json",
+    )
+
+
+def _remote_evaluator():
+    return {
+        "id": EVALUATOR_ID,
+        "legacy_uid": None,
+        "first_name": "Ravi",
+        "last_name": "Kumar",
+        "email": "ravi@nxtwave.co.in",
+        "role": "evaluator",
+        "approval_status": "pending",
+        "employee_id": "NW0001",
+        "mobile_number": "9876543210",
+        "profile_completed": True,
+    }
+
+
+def _evaluator_signup(fake, firebase):
+    mirror = AuthMirrorService(firebase=firebase, client=fake)
+    return _proxy_client(fake, mirror).post(
+        "/auth-v2/register/evaluator/complete",
+        json={"email": "Ravi@nxtwave.co.in", "password": "Secret123"},
+    )
+
+
+def test_evaluator_signup_is_mirrored_as_pending():
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator()})
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert fake.user_calls == [EVALUATOR_ID]
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+    assert doc["employee_id"] == "NW0001"
+    assert doc["mobile_no"] == "+919876543210"
+
+
+def test_evaluator_signup_is_saved_from_the_answer_when_the_fetch_fails():
+    fake = FakeAuthClient()  # GET /internal/users/{id} finds nothing
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["email"] == "ravi@nxtwave.co.in"
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+
+
+def test_evaluator_signup_asks_to_try_again_when_nothing_is_saved():
+    fake = FakeAuthClient()
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+    firebase.set_document = MagicMock(side_effect=RuntimeError("Firestore down"))
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "EVALUATOR_NOT_SAVED"
+
+
+def test_evaluator_signup_retry_after_email_taken_is_a_success():
+    # The first try saved the evaluator, but its answer never reached the user.
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=409,
+        body=b'{"detail":{"code":"EMAIL_TAKEN","message":"An account with this email already exists"}}',
+        content_type="application/json",
+    )
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "users",
+        EVALUATOR_ID,
+        {
+            "email": "ravi@nxtwave.co.in",
+            "name": "Ravi Kumar",
+            "role": "evaluator",
+            "approval_status": "pending",
+        },
+    )
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == EVALUATOR_ID
+    assert response.json()["approval_status"] == "pending"
+
+
+def test_email_taken_by_anyone_else_is_passed_on():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=409,
+        body=b'{"detail":{"code":"EMAIL_TAKEN","message":"An account with this email already exists"}}',
+        content_type="application/json",
+    )
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "users",
+        "student-9",
+        {"email": "ravi@nxtwave.co.in", "role": "student"},
+    )
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EMAIL_TAKEN"
+
+
 def test_forward_logout_clears_session_cookies():
     fake = FakeAuthClient()
     fake.reply = ForwardedResponse(

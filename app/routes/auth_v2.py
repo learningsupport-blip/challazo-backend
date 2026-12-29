@@ -61,6 +61,12 @@ _FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
 MIRROR_PATHS = frozenset(
     {"login", "register/complete", "student-profile/complete", "profile/complete"}
 )
+# Evaluator sign-up answers without a token (the account waits for approval),
+# so it is mirrored from the answer's user_id instead.
+EVALUATOR_SIGNUP_PATH = "register/evaluator/complete"
+EVALUATOR_PENDING_MESSAGE = (
+    "Evaluator registration submitted. Your account is pending admin approval."
+)
 
 
 def get_auth_service_client() -> AuthServiceClient:
@@ -121,6 +127,11 @@ async def forward_to_auth_service(
     if access_token and path.strip("/") in MIRROR_PATHS:
         await run_sync(_mirror_after_auth, mirror, payload, access_token)
 
+    if path.strip("/") == EVALUATOR_SIGNUP_PATH:
+        answer = await run_sync(_evaluator_signup_answer, mirror, forwarded, payload, body)
+        if answer is not None:
+            return answer
+
     csrf_token = None
     if access_token and isinstance(payload, dict):
         csrf_token = new_csrf_token()
@@ -157,6 +168,98 @@ def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: st
             mirror.sync_user(str(claims["sub"]), user_id=user_id)
     except Exception:
         logger.exception("Could not mirror the auth service user")
+
+
+def _evaluator_signup_answer(
+    mirror: AuthMirrorService,
+    forwarded: ForwardedResponse,
+    payload: Any,
+    body: bytes,
+) -> JSONResponse | None:
+    """
+    After an evaluator sign-up: put the pending evaluator in ``users/{id}`` so
+    admins see it in Pending evaluators.
+
+    The account is fetched from the auth service by the answer's ``user_id``
+    (it has the employee ID and mobile); if that fails, the answer itself is
+    saved. When nothing can be saved, 502 EVALUATOR_NOT_SAVED asks the user to
+    try again. The retry then gets 409 EMAIL_TAKEN from the auth service; that
+    is a success when the pending evaluator is already in Firestore. None
+    means: send the auth service's answer on as it is.
+    """
+    if 200 <= forwarded.status_code < 300 and isinstance(payload, dict):
+        if _mirror_new_evaluator(mirror, payload):
+            return None
+        return _error(
+            502,
+            "EVALUATOR_NOT_SAVED",
+            "Your registration could not be saved. Please try again.",
+        )
+    if forwarded.status_code == 409 and _detail_code(payload) == "EMAIL_TAKEN":
+        email = _request_email(body)
+        pending = _pending_evaluator(mirror, email) if email else None
+        if pending:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "user_id": pending.get("id"),
+                    "email": email,
+                    "name": pending.get("name") or "",
+                    "role": "evaluator",
+                    "approval_status": "pending",
+                    "message": EVALUATOR_PENDING_MESSAGE,
+                },
+            )
+    return None
+
+
+def _mirror_new_evaluator(mirror: AuthMirrorService, payload: dict[str, Any]) -> bool:
+    user_id = str(payload.get("user_id") or "")
+    if not user_id:
+        logger.error("Evaluator sign-up answer has no user_id; not mirrored")
+        return False
+    try:
+        if mirror.sync_user(user_id):
+            return True
+    except Exception:
+        logger.warning("Could not fetch new evaluator %s; saving the answer", user_id)
+    try:
+        saved = mirror.save(
+            {
+                "id": user_id,
+                "email": payload.get("email"),
+                "name": payload.get("name"),
+                "role": "evaluator",
+                "approval_status": payload.get("approval_status") or "pending",
+                "profile_completed": True,
+            },
+            user_id=user_id,
+        )
+        return saved is not None
+    except Exception:
+        logger.exception("Could not mirror new evaluator %s", user_id)
+        return False
+
+
+def _pending_evaluator(mirror: AuthMirrorService, email: str) -> dict[str, Any] | None:
+    for doc in mirror.firebase.query_collection("users", "email", "==", email):
+        if doc.get("role") == "evaluator" and doc.get("approval_status") == "pending":
+            return doc
+    return None
+
+
+def _request_email(body: bytes) -> str:
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError:
+        return ""
+    email = data.get("email") if isinstance(data, dict) else None
+    return str(email or "").strip().lower()
+
+
+def _detail_code(payload: Any) -> str:
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    return str(detail.get("code") or "") if isinstance(detail, dict) else ""
 
 
 def _outgoing_headers(request: Request) -> dict[str, str]:

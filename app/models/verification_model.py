@@ -86,13 +86,11 @@ class RegisterStartResponse(BaseModel):
 
 
 class AccountVerificationStartResponse(BaseModel):
-    """OTP session for a signed-in student or evaluator asked to verify."""
+    """Email code session for a signed-in account asked to verify."""
 
     session_id: str
     email: str
-    mobile_number: str = ""
     email_required: bool = False
-    mobile_required: bool = False
 
 
 class AccountVerificationCompleteRequest(BaseModel):
@@ -377,20 +375,14 @@ class ForgotPasswordResetResponse(BaseModel):
 
 
 class StaffProfileStartRequest(BaseModel):
-    """First login: verify the account email and a new mobile number."""
+    """First login: verify the account email (email code only)."""
 
     email: EmailStr
-    mobile_number: str = Field(..., min_length=8, max_length=20)
 
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, value: str) -> str:
         return strip_required(value).lower()
-
-    @field_validator("mobile_number")
-    @classmethod
-    def normalize_mobile(cls, value: str) -> str:
-        return normalize_e164(value)
 
 
 class StaffProfileStartResponse(BaseModel):
@@ -398,7 +390,7 @@ class StaffProfileStartResponse(BaseModel):
 
 
 class StaffProfileCompleteRequest(BaseModel):
-    """Save employee ID after the same email OTP and phone checks succeed."""
+    """Save employee ID and mobile (a plain field) after the email code is verified."""
 
     session_id: str = Field(..., min_length=8, max_length=80)
     email: EmailStr

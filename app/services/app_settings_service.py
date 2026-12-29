@@ -177,12 +177,12 @@ def verification_due_for(user: dict[str, Any], config: dict[str, Any]) -> dict[s
     """
     channels = channels_for_role(config, str(user.get("role") or ""))
     if str(user.get("role") or "") not in _REGISTRATION_ROLES:
-        return {"email": False, "mobile": False}
+        return {"email": False}
     if user.get("verification_required") is not True:
-        return {"email": False, "mobile": False}
+        return {"email": False}
+    # Email code only: the mobile number is kept as a plain field.
     return {
         "email": channels["email_verification_enabled"] and user.get("email_verified") is False,
-        "mobile": channels["mobile_verification_enabled"] and user.get("phone_verified") is False,
     }
 
 
@@ -514,9 +514,9 @@ class AppSettingsService:
         if str(user.get("role") or "") not in _REGISTRATION_ROLES:
             return False
         channels = channels_for_role(config, str(user.get("role") or ""))
-        email_gap = channels["email_verification_enabled"] and user.get("email_verified") is False
-        phone_gap = channels["mobile_verification_enabled"] and user.get("phone_verified") is False
-        return email_gap or phone_gap
+        return bool(
+            channels["email_verification_enabled"] and user.get("email_verified") is False
+        )
 
     def ensure_default_profile_password(self) -> None:
         """Idempotently seed Profile Password to ``12345678`` when missing."""

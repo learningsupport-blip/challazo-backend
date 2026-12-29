@@ -101,8 +101,10 @@ async def start_staff_profile(
     """
     First login for a Super Admin-created account.
 
-    Starts the same verification session used by registration. Email must be
-    the login email. Call the existing email OTP and phone-token routes next.
+    Starts an email code session. Email must be the login email. Then call
+    ``/auth/email/send-otp`` and ``/auth/email/verify-otp``, and
+    ``/auth/profile/complete`` with the employee ID and the mobile number (a
+    plain field, not verified).
     """
     session_id = await run_sync(verification.start_staff_profile, current_user.user_id, payload)
     return StaffProfileStartResponse(session_id=session_id)
@@ -204,9 +206,9 @@ async def start_account_verification(
     verification: VerificationService = Depends(get_verification_service),
 ) -> AccountVerificationStartResponse:
     """
-    Start OTP for a signed-in account Super Admin has asked to verify.
+    Start the email code for a signed-in account Super Admin has asked to verify.
 
-    ``email_required`` and ``mobile_required`` say which Verify buttons to show.
+    Email code only; the mobile number is not verified.
     """
     started = await run_sync(verification.start_account_verification, current_user.user_id)
     return AccountVerificationStartResponse(**started)

@@ -1001,11 +1001,9 @@ def _verified_staff_profile(client):
     service.user_service.auth_service = client
     session_id = service.start_staff_profile(
         "staff-1",
-        StaffProfileStartRequest(email="ada@challazo.com", mobile_number="9876543210"),
+        StaffProfileStartRequest(email="ada@challazo.com"),
     )
-    firebase.update_document(
-        "verification_sessions", session_id, {"email_verified": True, "phone_verified": True}
-    )
+    firebase.update_document("verification_sessions", session_id, {"email_verified": True})
     request = StaffProfileCompleteRequest(
         session_id=session_id,
         email="ada@challazo.com",
@@ -1030,7 +1028,7 @@ def test_staff_profile_complete_is_sent_to_auth_service_first():
                 "employee_id": "EMP-1",
                 "mobile_number": "9876543210",
                 "email_verified": True,
-                "phone_verified": True,
+                "phone_verified": False,
             },
         )
     ]

@@ -163,7 +163,8 @@ def test_each_role_uses_its_own_channels():
     )
     service = AppSettingsService(firebase=firebase)
     status = service.registration_status()
-    assert status["pending_count"] == 3
+    # Email code only: the evaluator, with email off, has nothing to verify.
+    assert status["pending_count"] == 2
     assert status["student"]["mobile_verification_enabled"] is False
     assert status["evaluator"]["email_verification_enabled"] is False
 
@@ -176,12 +177,11 @@ def test_each_role_uses_its_own_channels():
     released_evaluator = {**released_student, "role": "evaluator"}
     released_admin = {**released_student, "role": "admin"}
     config = service.get_registration_config()
-    assert verification_due_for(released_student, config) == {"email": True, "mobile": False}
-    assert verification_due_for(released_evaluator, config) == {"email": False, "mobile": True}
-    assert verification_due_for(released_admin, config) == {"email": True, "mobile": True}
+    assert verification_due_for(released_student, config) == {"email": True}
+    assert verification_due_for(released_evaluator, config) == {"email": False}
+    assert verification_due_for(released_admin, config) == {"email": True}
     assert verification_due_for({**released_student, "role": "super_admin"}, config) == {
-        "email": False,
-        "mobile": False,
+        "email": False
     }
 
 
@@ -193,9 +193,20 @@ def test_login_due_only_after_release_and_only_for_open_channels():
         "phone_verified": False,
         "verification_required": False,
     }
-    assert verification_due_for(waiting, config) == {"email": False, "mobile": False}
+    assert verification_due_for(waiting, config) == {"email": False}
     released = {**waiting, "verification_required": True}
-    assert verification_due_for(released, config) == {"email": True, "mobile": False}
+    assert verification_due_for(released, config) == {"email": True}
+
+
+def test_mobile_is_never_due():
+    config = {"email_verification_enabled": False, "mobile_verification_enabled": True}
+    released = {
+        "role": "student",
+        "email_verified": True,
+        "phone_verified": False,
+        "verification_required": True,
+    }
+    assert verification_due_for(released, config) == {"email": False}
 
 
 def test_account_verification_requires_the_open_channel():
@@ -222,8 +233,11 @@ def test_account_verification_requires_the_open_channel():
         email_service=RecordingEmailService(),
     )
     started = verification.start_account_verification("student-1")
-    assert started["email_required"] is True
-    assert started["mobile_required"] is False
+    assert started == {
+        "session_id": started["session_id"],
+        "email": "ada@example.com",
+        "email_required": True,
+    }
 
     try:
         verification.finish_account_verification("student-1", started["session_id"])

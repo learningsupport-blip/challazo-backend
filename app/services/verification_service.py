@@ -696,7 +696,7 @@ class VerificationService:
         }
 
     def start_account_verification(self, user_id: str) -> dict[str, Any]:
-        """Open an OTP session for a student or evaluator Super Admin has asked."""
+        """Open an email code session for an account Super Admin has asked to verify."""
         from app.services.app_settings_service import (
             AppSettingsService,
             verification_due_for,
@@ -715,40 +715,24 @@ class VerificationService:
             )
         config = AppSettingsService(firebase=self.firebase).get_registration_config()
         due = verification_due_for(user, config)
-        if not due["email"] and not due["mobile"]:
+        if not due["email"]:
             raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
 
         email = str(user.get("email") or "").strip().lower()
-        phone = stored_mobile(user)
-        if due["mobile"] and not phone:
-            raise BadRequestError(
-                "This account has no mobile number to verify",
-                code="MOBILE_MISSING",
-            )
         session_id = new_uuid()
         doc = self._new_session_doc(
             email,
-            phone or None,
+            None,
             self._now(),
             role=str(user.get("role") or "student"),
             purpose=PURPOSE_ACCOUNT,
             user_id=user_id,
         )
-        if not due["email"]:
-            doc["email_verified"] = True
-        if not due["mobile"]:
-            doc["phone_verified"] = True
         self.firebase.set_document(SESSIONS, session_id, doc)
-        return {
-            "session_id": session_id,
-            "email": email,
-            "mobile_number": phone,
-            "email_required": due["email"],
-            "mobile_required": due["mobile"],
-        }
+        return {"session_id": session_id, "email": email, "email_required": True}
 
     def finish_account_verification(self, user_id: str, session_id: str) -> dict[str, Any]:
-        """Store the channels this login just verified and clear the popup flag."""
+        """Store the verified email and clear the popup flag."""
         from app.services.app_settings_service import (
             AppSettingsService,
             verification_due_for,
@@ -765,29 +749,21 @@ class VerificationService:
         config = AppSettingsService(firebase=self.firebase).get_registration_config()
         due = verification_due_for(user, config)
         email = str(user.get("email") or "").strip().lower()
-        phone = stored_mobile(user)
         session_email = str(session.get("email") or "").strip().lower()
-        session_phone = str(session.get("phone") or "").strip()
-        if due["email"] and (not session.get("email_verified") or session_email != email):
-            raise ForbiddenError("Email must be verified", code="NOT_VERIFIED")
-        if due["mobile"] and (not session.get("phone_verified") or session_phone != phone):
-            raise ForbiddenError("Mobile number must be verified", code="NOT_VERIFIED")
-        if not due["email"] and not due["mobile"]:
+        if not due["email"]:
             raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
+        if not session.get("email_verified") or session_email != email:
+            raise ForbiddenError("Email must be verified", code="NOT_VERIFIED")
 
         self.user_service.update_user(
             user_id,
-            {
-                **({"email_verified": True} if due["email"] else {}),
-                **({"phone_verified": True} if due["mobile"] else {}),
-                "verification_required": False,
-            },
+            {"email_verified": True, "verification_required": False},
         )
         self.firebase.delete_document(SESSIONS, session_id)
         return self.user_service.get_user(user_id) or {}
 
     def start_staff_profile(self, user_id: str, request: StaffProfileStartRequest) -> str:
-        """Open the same email OTP + phone session for a Super Admin-created login."""
+        """Open an email code session for a Super Admin-created login."""
         user = self._require_staff_profile(user_id)
         account_email = str(user.get("email") or "").strip().lower()
         if request.email != account_email:
@@ -795,7 +771,6 @@ class VerificationService:
                 "Email must be the address this account signs in with",
                 code="EMAIL_MISMATCH",
             )
-        self._assert_phone_available(request.mobile_number, user_id)
         session_id = new_uuid()
         now = self._now()
         self.firebase.set_document(
@@ -803,7 +778,7 @@ class VerificationService:
             session_id,
             self._new_session_doc(
                 request.email,
-                request.mobile_number,
+                None,
                 now,
                 role=str(user.get("role") or "admin"),
                 purpose=PURPOSE_STAFF_PROFILE,
@@ -815,7 +790,12 @@ class VerificationService:
     def complete_staff_profile(
         self, user_id: str, request: StaffProfileCompleteRequest
     ) -> dict[str, Any]:
-        """Store employee ID and mobile after the channels this role requires."""
+        """
+        Store employee ID and mobile once the email code is verified.
+
+        Email code only: the mobile is saved as a plain field, with
+        ``phone_verified`` false, here and in the auth service.
+        """
         user = self._require_staff_profile(user_id)
         session = self._load_session(request.session_id)
         self._assert_purpose(session, PURPOSE_STAFF_PROFILE)
@@ -831,22 +811,15 @@ class VerificationService:
             str(user.get("role") or "admin"),
         )
         email_on = channels["email_verification_enabled"]
-        phone_on = channels["mobile_verification_enabled"]
         if email_on and not session.get("email_verified"):
             raise ForbiddenError(
                 "Email must be verified before this profile can be saved",
                 code="NOT_VERIFIED",
             )
-        if phone_on and not session.get("phone_verified"):
-            raise ForbiddenError(
-                "Mobile number must be verified before this profile can be saved",
-                code="NOT_VERIFIED",
-            )
         session_email = str(session.get("email") or "").strip()
-        session_phone = str(session.get("phone") or "").strip()
-        if session_email != request.email or session_phone != request.mobile_number:
+        if session_email != request.email:
             raise ForbiddenError(
-                "Submitted email or mobile does not match verified values",
+                "Submitted email does not match the verified email",
                 code="IDENTIFIER_MISMATCH",
             )
         account_email = str(user.get("email") or "").strip().lower()
@@ -870,7 +843,7 @@ class VerificationService:
                 "employee_id": employee_id,
                 "mobile_number": ten_digit_mobile(request.mobile_number),
                 "email_verified": email_on,
-                "phone_verified": phone_on,
+                "phone_verified": False,
             },
         )
         self.user_service.update_user(
@@ -879,7 +852,7 @@ class VerificationService:
                 "mobile_no": request.mobile_number,
                 "employee_id": employee_id,
                 "email_verified": email_on,
-                "phone_verified": phone_on,
+                "phone_verified": False,
                 "profile_completed": True,
             },
         )
@@ -891,7 +864,7 @@ class VerificationService:
             "mobile_no": request.mobile_number,
             "employee_id": employee_id,
             "email_verified": email_on,
-            "phone_verified": phone_on,
+            "phone_verified": False,
         }
 
     def _require_staff_profile(self, user_id: str) -> dict[str, Any]:

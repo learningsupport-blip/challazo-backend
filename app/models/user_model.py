@@ -22,10 +22,9 @@ NXTWAVE_EMAIL_DOMAIN = "@nxtwave.co.in"
 
 
 class VerificationDue(BaseModel):
-    """Channels a signed-in student or evaluator must still verify."""
+    """What a signed-in account must still verify: the email only."""
 
     email: bool = False
-    mobile: bool = False
 
 
 class TeamMember(BaseModel):

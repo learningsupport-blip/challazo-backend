@@ -1,4 +1,4 @@
-"""First-login email, mobile, and employee ID for Super Admin-created users."""
+"""First-login email code, mobile and employee ID for Super Admin-created users."""
 
 from unittest.mock import MagicMock
 
@@ -61,22 +61,20 @@ def _service() -> tuple[VerificationService, FakeFirebase]:
     )
 
 
-def test_staff_profile_requires_the_login_email_and_both_verifications():
+def test_staff_profile_needs_the_login_email_code_only():
     service, firebase = _service()
     with pytest.raises(ForbiddenError) as mismatch:
-        service.start_staff_profile(
-            "staff-1",
-            StaffProfileStartRequest(email="other@challazo.com", mobile_number="9876543210"),
-        )
+        service.start_staff_profile("staff-1", StaffProfileStartRequest(email="other@challazo.com"))
     assert mismatch.value.code == "EMAIL_MISMATCH"
 
+    # An older frontend may still send the mobile here; it is ignored.
     session_id = service.start_staff_profile(
         "staff-1",
         StaffProfileStartRequest(email="ada@challazo.com", mobile_number="9876543210"),
     )
     session = firebase.get_document("verification_sessions", session_id)
     assert session["purpose"] == PURPOSE_STAFF_PROFILE
-    assert session["phone"] == "+919876543210"
+    assert not session.get("phone")
 
     with pytest.raises(ForbiddenError) as unverified:
         service.complete_staff_profile(
@@ -90,11 +88,8 @@ def test_staff_profile_requires_the_login_email_and_both_verifications():
         )
     assert unverified.value.code == "NOT_VERIFIED"
 
-    firebase.update_document(
-        "verification_sessions",
-        session_id,
-        {"email_verified": True, "phone_verified": True},
-    )
+    # Only the email code: no phone check stands in the way.
+    firebase.update_document("verification_sessions", session_id, {"email_verified": True})
     completed = service.complete_staff_profile(
         "staff-1",
         StaffProfileCompleteRequest(
@@ -109,7 +104,7 @@ def test_staff_profile_requires_the_login_email_and_both_verifications():
     assert stored["employee_id"] == "EMP-1"
     assert stored["mobile_no"] == "+919876543210"
     assert stored["email_verified"] is True
-    assert stored["phone_verified"] is True
+    assert stored["phone_verified"] is False
     assert stored["profile_completed"] is True
     assert firebase.get_document("verification_sessions", session_id) is None
 
@@ -122,14 +117,9 @@ def test_staff_profile_rejects_a_taken_employee_id_or_mobile():
         {"email": "other@challazo.com", "employee_id": "EMP-9", "mobile_no": "+919111111111"},
     )
     session_id = service.start_staff_profile(
-        "staff-1",
-        StaffProfileStartRequest(email="ada@challazo.com", mobile_number="9876543210"),
+        "staff-1", StaffProfileStartRequest(email="ada@challazo.com")
     )
-    firebase.update_document(
-        "verification_sessions",
-        session_id,
-        {"email_verified": True, "phone_verified": True},
-    )
+    firebase.update_document("verification_sessions", session_id, {"email_verified": True})
     with pytest.raises(ConflictError) as taken:
         service.complete_staff_profile(
             "staff-1",
@@ -142,8 +132,14 @@ def test_staff_profile_rejects_a_taken_employee_id_or_mobile():
         )
     assert taken.value.code == "EMPLOYEE_ID_TAKEN"
     with pytest.raises(ConflictError) as phone:
-        service.start_staff_profile(
+        service.complete_staff_profile(
             "staff-1",
-            StaffProfileStartRequest(email="ada@challazo.com", mobile_number="+919111111111"),
+            StaffProfileCompleteRequest(
+                session_id=session_id,
+                email="ada@challazo.com",
+                mobile_number="+919111111111",
+                employee_id="EMP-1",
+            ),
         )
     assert phone.value.code == "PHONE_TAKEN"
+    assert firebase.get_document("users", "staff-1")["profile_completed"] is False

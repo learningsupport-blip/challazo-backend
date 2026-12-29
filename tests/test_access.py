@@ -81,6 +81,7 @@ class RecordingAuthService(AuthServiceClient):
 
     def __init__(self) -> None:
         super().__init__(session=MagicMock())
+        self.session.request.return_value = MagicMock(status_code=200)
         self.created: list[dict] = []
         self.deleted: list[str] = []
 

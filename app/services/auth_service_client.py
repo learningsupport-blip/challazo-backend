@@ -46,10 +46,6 @@ def auth_service_url() -> str:
     return os.getenv("AUTH_SERVICE_URL", "").strip().rstrip("/")
 
 
-def auth_service_enabled() -> bool:
-    return bool(auth_service_url())
-
-
 def auth_service_issuer() -> str:
     return os.getenv("AUTH_SERVICE_ISSUER", "").strip() or DEFAULT_ISSUER
 
@@ -73,10 +69,6 @@ class ForwardedResponse:
 class AuthServiceClient:
     def __init__(self, session: Any = None):
         self.session = session or requests
-
-    @property
-    def enabled(self) -> bool:
-        return auth_service_enabled()
 
     def forward(
         self,
@@ -142,12 +134,6 @@ class AuthServiceClient:
         A 404 USER_NOT_FOUND means the user is already gone there, which is
         fine. Anything else raises AuthServiceCallError.
         """
-        if not self.enabled:
-            raise AuthServiceCallError(
-                "This user signed up through the auth service, which is not configured",
-                code="AUTH_SERVICE_DISABLED",
-                status_code=503,
-            )
         try:
             response = self.session.request(
                 "DELETE",
@@ -218,20 +204,13 @@ class AuthServiceClient:
     # ----- staff and roles -------------------------------------------------
     # Firestore is written first, except on create (it needs the new id).
     # Calls that must go through raise AuthServiceCallError; the push_* / try_*
-    # calls only log. Nothing is sent while AUTH_SERVICE_URL is empty (create
-    # and delete then raise 503 AUTH_SERVICE_DISABLED).
+    # calls only log.
 
     def create_user(self, user: dict[str, Any]) -> str:
         """
         ``POST /internal/users``; returns the created user's ``id``.
         The body may hold a password: never logged.
         """
-        if not self.enabled:
-            raise AuthServiceCallError(
-                "The auth service is not configured",
-                code="AUTH_SERVICE_DISABLED",
-                status_code=503,
-            )
         response = self._must("POST", "/internal/users", user)
         try:
             created = response.json()
@@ -248,8 +227,7 @@ class AuthServiceClient:
 
     def update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """``PATCH /internal/users/{id}``. A user the auth service doesn't have is skipped."""
-        if self.enabled:
-            self._must("PATCH", f"/internal/users/{user_id}", fields, missing_ok=True)
+        self._must("PATCH", f"/internal/users/{user_id}", fields, missing_ok=True)
 
     def try_update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """Like update_user, but a failure is only logged."""
@@ -334,8 +312,6 @@ class AuthServiceClient:
         )
 
     def _try(self, method: str, path: str, body: dict[str, Any] | None) -> None:
-        if not self.enabled:
-            return
         try:
             response = self._internal_call(method, path, body)
         except AuthServiceCallError as exc:
@@ -383,13 +359,13 @@ class AuthServiceClient:
 
     def push_catalog_item(self, kind: str, item: dict[str, Any]) -> None:
         """Create or update one product, university or batch. Never raises."""
-        if not self.enabled or not item.get("id"):
+        if not item.get("id"):
             return
         self._send_catalog("PUT", f"/internal/catalog/{kind}/{item['id']}", item)
 
     def remove_catalog_item(self, kind: str, item_id: str) -> None:
         """Delete one product, university or batch. Never raises."""
-        if not self.enabled or not item_id:
+        if not item_id:
             return
         self._send_catalog("DELETE", f"/internal/catalog/{kind}/{item_id}", None)
 

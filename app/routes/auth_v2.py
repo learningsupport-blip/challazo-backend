@@ -27,7 +27,6 @@ from app.services.auth_mirror_service import AuthMirrorService, challazo_user_id
 from app.services.auth_service_client import (
     AuthServiceClient,
     ForwardedResponse,
-    auth_service_enabled,
 )
 from app.services.auth_service_tokens import is_auth_service_token
 from app.utils.async_io import run_sync
@@ -82,8 +81,6 @@ async def forward_to_auth_service(
     client: AuthServiceClient = Depends(get_auth_service_client),
     mirror: AuthMirrorService = Depends(get_auth_mirror),
 ) -> Response:
-    if not auth_service_enabled():
-        return _error(503, "AUTH_SERVICE_DISABLED", "The auth service is not set up")
     if path.strip("/").startswith(REFUSED_PREFIX):
         return _error(404, "NOT_FOUND", "Use /auth/profile/start and /auth/profile/complete")
 

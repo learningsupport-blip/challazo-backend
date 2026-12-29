@@ -54,7 +54,7 @@ def _service() -> tuple[VerificationService, FakeFirebase]:
             "profile_completed": False,
         },
     )
-    users = UserService(firebase=firebase)
+    users = UserService(firebase=firebase, auth_service=MagicMock())
     return (
         VerificationService(firebase=firebase, user_service=users, email_service=MagicMock()),
         firebase,

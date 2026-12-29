@@ -154,18 +154,6 @@ def test_create_user_without_an_id_in_the_answer_fails():
     assert exc.value.code == "AUTH_SERVICE_SYNC_FAILED"
 
 
-def test_create_user_without_url_is_a_503(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-
-    with pytest.raises(AuthServiceCallError) as exc:
-        AuthServiceClient(session=session).create_user({"email": "a@x.com"})
-
-    assert exc.value.status_code == 503
-    assert exc.value.code == "AUTH_SERVICE_DISABLED"
-    session.request.assert_not_called()
-
-
 def test_create_user_email_taken_is_a_409():
     client = AuthServiceClient(session=_session(_reply(409, "EMAIL_TAKEN")))
 
@@ -265,17 +253,6 @@ def test_sync_roles_posts_list_and_raises_on_failure():
     session.request.return_value = _reply(500)
     with pytest.raises(InfrastructureError):
         client.sync_roles(roles)
-
-
-def test_nothing_is_sent_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    client = AuthServiceClient(session=session)
-    client.update_user("u1", {"first_name": "Sita"})
-    client.push_role("r", "R", [])
-    client.rename_role("r", "s", "S")
-    client.remove_role("r")
-    session.request.assert_not_called()
 
 
 # ----- roles -----------------------------------------------------------------
@@ -847,16 +824,11 @@ def test_sync_roles_sends_custom_roles():
     }
 
 
-def test_sync_roles_errors(monkeypatch):
+def test_sync_roles_errors():
     client = _sync_roles_client(_session(_reply(500)))
     response = client.post("/admin/auth-service/sync-roles")
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
-
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    response = client.post("/admin/auth-service/sync-roles")
-    assert response.status_code == 400
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
 
 
 def _verified_staff_profile(client):
@@ -964,20 +936,6 @@ def test_ten_digit_mobile():
     assert ten_digit_mobile("+919876543210") == "9876543210"
     assert ten_digit_mobile("98765 43210") == "9876543210"
     assert ten_digit_mobile(None) == ""
-
-
-def test_evaluator_delete_without_url_deletes_nothing(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    firebase, service = _user_service(AuthServiceClient(session=session))
-    firebase.set_document("users", "eval-1", {"role": "evaluator"})
-
-    with pytest.raises(AuthServiceCallError) as exc:
-        service.delete_evaluator_account("eval-1")
-
-    assert exc.value.code == "AUTH_SERVICE_DISABLED"
-    session.request.assert_not_called()
-    assert firebase.get_document("users", "eval-1") is not None
 
 
 def test_staff_delete_no_longer_touches_firebase_auth():

@@ -187,15 +187,6 @@ def _proxy_client(fake: FakeAuthClient, mirror=None) -> TestClient:
     return TestClient(app)
 
 
-def test_forward_returns_503_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    fake = FakeAuthClient()
-    response = _proxy_client(fake).post("/auth-v2/login", json={})
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_DISABLED"
-    assert fake.forwarded == []
-
-
 def test_forward_login_sets_session_and_rewrites_refresh_cookie():
     access_token = _token(_rsa_key())
     fake = FakeAuthClient()
@@ -1114,14 +1105,6 @@ def test_catalog_failure_does_not_fail_the_change():
     assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
 
 
-def test_catalog_is_skipped_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    service = ProductService(firebase=FakeFirebase(), catalog=AuthServiceClient(session=session))
-    service.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
-    session.request.assert_not_called()
-
-
 def _sync_client(fake: FakeAuthClient) -> TestClient:
     firebase = FakeFirebase()
     products = ProductService(firebase=firebase, catalog=fake)
@@ -1154,7 +1137,7 @@ def test_sync_catalog_sends_full_lists():
     assert sent["batches"][0]["name"] == "2026"
 
 
-def test_sync_catalog_errors(monkeypatch):
+def test_sync_catalog_errors():
     fake = FakeAuthClient()
     client = _sync_client(fake)
 
@@ -1162,11 +1145,6 @@ def test_sync_catalog_errors(monkeypatch):
     response = client.post("/admin/auth-service/sync-catalog")
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
-
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    response = client.post("/admin/auth-service/sync-catalog")
-    assert response.status_code == 400
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
 
 
 def test_sync_catalog_client_posts_with_secret_and_raises_on_failure():
@@ -1234,16 +1212,6 @@ def test_delete_user_client_errors(reply, status_code, code):
     assert exc.value.code == code
 
 
-def test_delete_user_client_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    with pytest.raises(AuthServiceCallError) as exc:
-        AuthServiceClient(session=session).delete_user(STUDENT_ID)
-    assert exc.value.status_code == 503
-    assert exc.value.code == "AUTH_SERVICE_DISABLED"
-    session.request.assert_not_called()
-
-
 def _student_with_team(firebase, auth_source=None):
     student = {"role": "student", "email": "asha@example.com", "name": "Asha Rao"}
     if auth_source:
@@ -1291,21 +1259,6 @@ def test_deleting_firebase_student_also_deletes_in_auth_service_by_firestore_id(
 
     assert fake.deleted == [STUDENT_ID]
     assert firebase.get_document("users", STUDENT_ID) is None
-
-
-def test_deleting_a_student_without_url_deletes_nothing(monkeypatch):
-    # The login only lives in the auth service, so it can't be left behind.
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    firebase = FakeFirebase()
-    _student_with_team(firebase)
-
-    with pytest.raises(AuthServiceCallError) as exc:
-        UserService(firebase=firebase, auth_service=AuthServiceClient()).delete_student_account(
-            STUDENT_ID
-        )
-
-    assert exc.value.code == "AUTH_SERVICE_DISABLED"
-    assert firebase.get_document("users", STUDENT_ID) is not None
 
 
 def test_student_not_in_auth_service_is_still_deleted():

@@ -258,16 +258,6 @@ class AuthServiceClient:
         except AuthServiceCallError as exc:
             logger.warning("Auth service update of user %s failed: %s", user_id, exc)
 
-    def set_password(self, user_id: str, password: str) -> None:
-        """``PUT /internal/users/{id}/password``. A user it doesn't have is skipped."""
-        if self.enabled:
-            self._must(
-                "PUT",
-                f"/internal/users/{user_id}/password",
-                {"password": password},
-                missing_ok=True,
-            )
-
     def push_role(self, role_id: str, name: str, permissions: list[str]) -> None:
         """``PUT /internal/roles/{id}``. Never raises."""
         self._try("PUT", f"/internal/roles/{role_id}", {"name": name, "permissions": permissions})

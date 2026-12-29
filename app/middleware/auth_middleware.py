@@ -19,8 +19,7 @@ from app.services.auth_service_tokens import (
     default_verifier,
     is_auth_service_token,
 )
-from app.services.registration_service import RegistrationService
-from app.services.user_service import UserService
+from app.services.user_service import UserService, resolve_approval_status
 from app.utils.async_io import run_sync
 from app.utils.auth_cookies import (
     AUTH_COOKIE_NAME,
@@ -118,7 +117,7 @@ def _authenticate_token(token: str, user_service: UserService | None = None) -> 
 
 
 def _current_user(user_id: str, user_data: dict, user_service: UserService) -> CurrentUser:
-    approval_status = RegistrationService.resolve_approval_status(user_data)
+    approval_status = resolve_approval_status(user_data)
     access = AccessService(firebase=user_service.firebase)
     role = user_data.get("role", "student")
 
@@ -139,15 +138,13 @@ def _current_user(user_id: str, user_data: dict, user_service: UserService) -> C
 
 
 # Signed-in routes a user may still call while ``profile_completed`` is false.
-# Logout, phone OTP, GET /products, and the campus and batch lists need no
-# login, so they are never blocked.
+# /auth-v2/* (the student profile, logout), GET /products, and the campus and
+# batch lists don't go through this check, so they are never blocked.
 _PROFILE_SETUP_PATHS = (
     "/auth/me",
     "/auth/csrf",
     "/auth/profile/start",
     "/auth/profile/complete",
-    "/auth/student-profile/start",
-    "/auth/student-profile/complete",
 )
 
 

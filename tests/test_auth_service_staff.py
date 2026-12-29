@@ -3,22 +3,19 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
 import requests
 from fastapi.testclient import TestClient
 
-import tests.test_forgot_password as forgot
 import tests.test_staff_profile as staff_profile
 from app.dependencies import (
     get_access_service,
-    get_firebase,
     get_user_service,
     get_verification_service,
 )
-from app.exceptions import BadRequestError, ConflictError, InfrastructureError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, InfrastructureError
 from app.main import app
 from app.middleware.auth_middleware import (
     get_admin_user,
@@ -33,8 +30,6 @@ from app.models.access_model import (
 )
 from app.models.user_model import CurrentUser
 from app.models.verification_model import (
-    ForgotPasswordResetRequest,
-    ForgotPasswordStartRequest,
     StaffProfileCompleteRequest,
     StaffProfileStartRequest,
 )
@@ -43,7 +38,6 @@ from app.services.auth_mirror_service import AuthMirrorService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.user_service import UserService
 from app.utils.phone import ten_digit_mobile
-from app.utils.time import IST
 from tests.signup_v2_fakes import FakeFirebase
 
 AUTH_URL = "http://auth.test"
@@ -73,10 +67,6 @@ class RecordingClient(AuthServiceClient):
 
     def try_update_user(self, user_id, fields):
         self.calls.append(("try_update_user", user_id, fields))
-
-    def set_password(self, user_id, password):
-        self.calls.append(("set_password", user_id, password))
-        self._fail()
 
     def delete_user(self, user_id):
         self.calls.append(("delete_user", user_id))
@@ -199,18 +189,6 @@ def test_update_user_patches_and_skips_unknown_user():
     client.update_user("u1", {"first_name": "Sita"})
 
 
-def test_set_password_puts_and_skips_unknown_user():
-    session = _session(_reply(204))
-    client = AuthServiceClient(session=session)
-    client.set_password("u1", "N3w-Passw0rd!")
-    args, body, _ = _sent(session)
-    assert args == ("PUT", f"{AUTH_URL}/internal/users/u1/password")
-    assert body == {"password": "N3w-Passw0rd!"}
-
-    session.request.return_value = _reply(404, "USER_NOT_FOUND")
-    client.set_password("u1", "N3w-Passw0rd!")
-
-
 @pytest.mark.parametrize(
     "reply, status_code, code",
     [
@@ -226,7 +204,6 @@ def test_required_calls_raise(reply, status_code, code):
     for call in (
         lambda: client.create_user({"legacy_uid": "u1"}),
         lambda: client.update_user("u1", {"first_name": "Sita"}),
-        lambda: client.set_password("u1", "N3w-Passw0rd!"),
     ):
         with pytest.raises(AuthServiceCallError) as exc:
             call()
@@ -237,7 +214,7 @@ def test_required_calls_raise(reply, status_code, code):
 def test_password_is_not_in_the_error():
     client = AuthServiceClient(session=_session(_reply(400, "VALIDATION_FAILED")))
     with pytest.raises(AuthServiceCallError) as exc:
-        client.set_password("u1", "N3w-Passw0rd!")
+        client.create_user({"email": "a@x.com", "password": "N3w-Passw0rd!"})
     assert "N3w-Passw0rd!" not in str(exc.value)
 
 
@@ -295,7 +272,6 @@ def test_nothing_is_sent_without_url(monkeypatch):
     session = MagicMock()
     client = AuthServiceClient(session=session)
     client.update_user("u1", {"first_name": "Sita"})
-    client.set_password("u1", "N3w-Passw0rd!")
     client.push_role("r", "R", [])
     client.rename_role("r", "s", "S")
     client.remove_role("r")
@@ -727,164 +703,6 @@ def test_failed_evaluator_delete_keeps_the_evaluator():
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     assert firebase.get_document("users", "eval-1") is not None
     assert firebase.deleted_users == []
-
-
-def _reset_request(session_id):
-    return ForgotPasswordResetRequest(
-        session_id=session_id,
-        email="ada@example.com",
-        mobile_number="9876543210",
-        new_password="Newpass1",
-        confirm_password="Newpass1",
-    )
-
-
-def _verified_reset(client):
-    service, firebase, _ = forgot._service(datetime(2026, 9, 4, 12, 0, tzinfo=IST))
-    service.user_service.auth_service = client
-    forgot._seed_user(firebase)
-    started = service.start_password_reset(ForgotPasswordStartRequest(email="ada@example.com"))
-    forgot._verify_both(service, started["session_id"])
-    return service, firebase, started["session_id"]
-
-
-def test_forgot_password_reset_goes_to_auth_service_first():
-    client = RecordingClient()
-    service, firebase, session_id = _verified_reset(client)
-
-    service.reset_password(_reset_request(session_id))
-
-    assert client.calls == [("set_password", "uid-ada", "Newpass1")]
-    assert firebase.password_updates == [("uid-ada", "Newpass1")]
-
-
-def test_failed_auth_service_reset_keeps_the_old_password():
-    service, firebase, session_id = _verified_reset(RecordingClient(error=_down()))
-
-    with pytest.raises(AuthServiceCallError):
-        service.reset_password(_reset_request(session_id))
-
-    assert firebase.password_updates == []
-    # The session stays, so the user can try again.
-    assert firebase.get_document("verification_sessions", session_id) is not None
-
-
-def test_forgot_password_sends_an_auth_service_user_elsewhere():
-    service, firebase, email = forgot._service(datetime(2026, 9, 4, 12, 0, tzinfo=IST))
-    forgot._seed_user(firebase)
-    firebase.update_document("users", "uid-ada", {"auth_source": "auth_service"})
-
-    with pytest.raises(NotFoundError) as missing:
-        service.start_password_reset(ForgotPasswordStartRequest(email="ada@example.com"))
-
-    assert missing.value.code == "ACCOUNT_NOT_FOUND"
-    assert email.sent_to == []
-
-
-def _old_login(monkeypatch, user_doc):
-    monkeypatch.setenv("FIREBASE_PROJECT_ID", "challazo-test")
-    monkeypatch.setenv("FIREBASE_WEB_API_KEY", "web-key")
-    firebase = MagicMock()
-    firebase.get_user_by_email.return_value = MagicMock(uid="uid-ada", email="ada@example.com")
-    users = MagicMock()
-    users.get_user.return_value = user_doc
-    app.dependency_overrides[get_firebase] = lambda: firebase
-    app.dependency_overrides[get_user_service] = lambda: users
-    app.dependency_overrides[get_access_service] = lambda: MagicMock()
-    response = TestClient(app).post(
-        "/auth/login", json={"email": "ada@example.com", "password": "Secret12"}
-    )
-    return response, firebase
-
-
-def test_old_login_sends_an_auth_service_user_elsewhere(monkeypatch):
-    response, firebase = _old_login(
-        monkeypatch, {"id": "uid-ada", "role": "student", "auth_source": "auth_service"}
-    )
-
-    assert response.status_code == 404
-    assert response.json()["detail"]["code"] == "ACCOUNT_NOT_FOUND"
-    firebase.sign_in_get_id_token.assert_not_called()
-
-
-def test_old_login_still_signs_in_a_firebase_user(monkeypatch):
-    _, firebase = _old_login(monkeypatch, {"id": "uid-ada", "role": "student"})
-
-    firebase.sign_in_get_id_token.assert_called_once_with("ada@example.com", "Secret12")
-
-
-def _change_password_client(auth_client, monkeypatch):
-    monkeypatch.setenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", "false")
-    firebase = MagicMock()
-    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-        user_id="staff-1", email="a@x.com", name="A", role="admin"
-    )
-    app.dependency_overrides[get_firebase] = lambda: firebase
-    app.dependency_overrides[get_user_service] = lambda: UserService(
-        firebase=FakeFirebase(), auth_service=auth_client
-    )
-    return TestClient(app), firebase
-
-
-def test_change_password_goes_to_auth_service_first(monkeypatch):
-    client = RecordingClient()
-    http, firebase = _change_password_client(client, monkeypatch)
-
-    response = http.post(
-        "/auth/change-password",
-        json={"new_password": "Newpass1", "confirm_new_password": "Newpass1"},
-    )
-
-    assert response.status_code == 200
-    assert client.calls == [("set_password", "staff-1", "Newpass1")]
-    firebase.update_user_password.assert_called_once_with("staff-1", "Newpass1")
-
-
-def test_failed_auth_service_password_change_changes_nothing(monkeypatch):
-    http, firebase = _change_password_client(RecordingClient(error=_down()), monkeypatch)
-
-    response = http.post(
-        "/auth/change-password",
-        json={"new_password": "Newpass1", "confirm_new_password": "Newpass1"},
-    )
-
-    assert response.status_code == 502
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
-    firebase.update_user_password.assert_not_called()
-
-
-@pytest.mark.parametrize("password, rule", WEAK_PASSWORDS)
-def test_weak_password_change_is_refused_before_anything_changes(monkeypatch, password, rule):
-    client = RecordingClient()
-    http, firebase = _change_password_client(client, monkeypatch)
-
-    response = http.post(
-        "/auth/change-password",
-        json={"new_password": password, "confirm_new_password": password},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == {"code": "WEAK_PASSWORD", "message": rule}
-    assert client.calls == []
-    firebase.update_user_password.assert_not_called()
-
-
-@pytest.mark.parametrize("password, rule", WEAK_PASSWORDS)
-def test_weak_forgot_password_reset_is_refused_before_anything_changes(password, rule):
-    client = RecordingClient()
-    service, firebase, session_id = _verified_reset(client)
-    request = _reset_request(session_id)
-    request.new_password = password
-    request.confirm_password = password
-
-    with pytest.raises(BadRequestError) as exc:
-        service.reset_password(request)
-
-    assert exc.value.code == "WEAK_PASSWORD"
-    assert exc.value.detail == rule
-    assert client.calls == []
-    assert firebase.password_updates == []
-    assert firebase.get_document("verification_sessions", session_id) is not None
 
 
 # ----- mirror ----------------------------------------------------------------

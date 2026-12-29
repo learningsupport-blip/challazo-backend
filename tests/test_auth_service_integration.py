@@ -415,6 +415,17 @@ def test_pending_evaluator_login_is_refused_by_the_auth_service():
     mirror.sync_user.assert_not_called()
 
 
+@pytest.mark.parametrize("path", ["profile/start", "profile/complete"])
+def test_auth_service_staff_profile_is_refused(path):
+    fake = FakeAuthClient()
+
+    response = _proxy_client(fake).post(f"/auth-v2/{path}", json={})
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "NOT_FOUND"
+    assert fake.forwarded == []
+
+
 EVALUATOR_ID = "7d3f1c2e-0b4a-4c1d-9e8f-123456789abc"
 EMAIL_TAKEN_BODY = b'{"detail":{"code":"EMAIL_TAKEN","message":"Email already exists"}}'
 
@@ -909,18 +920,6 @@ def test_firebase_token_is_refused():
     assert exc.value.status_code == 401
     verifier.verify.assert_not_called()
     user_service.get_user.assert_not_called()
-
-
-def test_old_routes_still_answer_when_switch_off_and_url_empty(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    app.dependency_overrides[get_app_settings_service] = lambda: AppSettingsService(
-        firebase=FakeFirebase()
-    )
-    client = TestClient(app)
-    assert client.get("/auth-mode").json() == {"use_auth_service": False}
-    logout = client.post("/auth/logout")
-    assert logout.status_code == 200
-    assert logout.json() == {"message": "Logged out successfully"}
 
 
 # ----- mirror ----------------------------------------------------------------

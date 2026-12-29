@@ -58,9 +58,10 @@ FORWARDED_COOKIE_PATH = "/"
 OLD_REFRESH_COOKIE_PATH = PROXY_PREFIX
 _FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
 # Answers after which users/{id} is created or refreshed.
-MIRROR_PATHS = frozenset(
-    {"login", "register/complete", "student-profile/complete", "profile/complete"}
-)
+MIRROR_PATHS = frozenset({"login", "register/complete", "student-profile/complete"})
+# The staff first-login profile is this backend's /auth/profile/*, never the
+# auth service's own.
+REFUSED_PREFIX = "profile/"
 # Evaluator sign-up answers without a token (the account waits for approval),
 # so it is mirrored from the answer's user_id instead.
 EVALUATOR_SIGNUP_PATH = "register/evaluator/complete"
@@ -99,6 +100,8 @@ async def forward_to_auth_service(
 ) -> Response:
     if not auth_service_enabled():
         return _error(503, "AUTH_SERVICE_DISABLED", "The auth service is not set up")
+    if path.strip("/").startswith(REFUSED_PREFIX):
+        return _error(404, "NOT_FOUND", "Use /auth/profile/start and /auth/profile/complete")
 
     body = await request.body()
     try:
@@ -126,6 +129,8 @@ async def forward_to_auth_service(
 
     if access_token and path.strip("/") in MIRROR_PATHS:
         await run_sync(_mirror_after_auth, mirror, payload, access_token)
+    if access_token and path.strip("/") == "login":
+        request.state.activity_actor = _login_actor(payload, access_token)
 
     if path.strip("/") == EVALUATOR_SIGNUP_PATH:
         answer = await run_sync(_evaluator_signup_answer, mirror, forwarded, payload, body)
@@ -168,6 +173,21 @@ def _mirror_after_auth(mirror: AuthMirrorService, payload: Any, access_token: st
             mirror.sync_user(str(claims["sub"]), user_id=user_id)
     except Exception:
         logger.exception("Could not mirror the auth service user")
+
+
+def _login_actor(payload: Any, access_token: str) -> dict[str, str]:
+    """Who signed in, for the application log (empty: not logged)."""
+    try:
+        claims = jwt.decode(access_token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return {}
+    body = payload if isinstance(payload, dict) else {}
+    return {
+        "user_id": challazo_user_id(claims),
+        "name": str(body.get("name") or ""),
+        "email": str(body.get("email") or claims.get("email") or ""),
+        "role": str(body.get("role") or claims.get("role") or ""),
+    }
 
 
 def _evaluator_signup_answer(

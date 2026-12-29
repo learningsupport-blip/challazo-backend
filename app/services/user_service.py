@@ -25,6 +25,15 @@ DEFAULT_USER_PAGE_SIZE = 15
 MAX_USER_PAGE_SIZE = 100
 USER_LIST_ROLES = frozenset({"student", "evaluator"})
 _CSV_FORMULA_PREFIXES = "=+-@"
+
+
+def resolve_approval_status(user_data: dict[str, Any]) -> ApprovalStatus | None:
+    """Approval status for evaluators only."""
+    if user_data.get("role") == "evaluator":
+        return user_data.get("approval_status", "pending")
+    return None
+
+
 USER_EXPORT_HEADERS = (
     "Student ID",
     "First Name",

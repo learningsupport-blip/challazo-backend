@@ -31,14 +31,14 @@ class FakeFirebase:
 
 
 def test_operation_labels_and_skip_list():
-    assert describe_operation("POST", "/auth/login") == ("Auth", "Signed in")
+    assert describe_operation("POST", "/auth-v2/login") == ("Auth", "Signed in")
     assert describe_operation("DELETE", "/admin/evaluators/eval-1")[1] == "Deleted an evaluator"
     assert describe_operation("GET", "/hackathons") == ("Hackathons", "Viewed hackathons")
     assert should_record("GET", "/auth/me") is False
     assert should_record("PATCH", "/auth/me") is True
     assert describe_operation("PATCH", "/auth/me") == ("Auth", "Updated profile")
     assert should_record("GET", "/admin/access/observation") is False
-    assert should_record("POST", "/auth/login") is True
+    assert should_record("POST", "/auth-v2/login") is True
 
 
 def test_observation_counts_active_users_roles_and_areas():

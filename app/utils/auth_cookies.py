@@ -53,20 +53,6 @@ def csrf_protection_enabled() -> bool:
     return os.getenv("CSRF_PROTECTION", "true").lower() in ("1", "true", "yes")
 
 
-def require_current_password_on_change() -> bool:
-    """
-    When true, change-password requires ``current_password``.
-
-    Default **true**. Set REQUIRE_CURRENT_PASSWORD_ON_CHANGE=false only if the
-    SPA has not shipped the field yet.
-    """
-    return os.getenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", "true").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-
-
 def new_csrf_token() -> str:
     return secrets.token_urlsafe(32)
 

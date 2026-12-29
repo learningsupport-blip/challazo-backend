@@ -28,7 +28,6 @@ from app.services.hackathon_service import HackathonService
 from app.services.leaderboard_service import LeaderboardService
 from app.services.metric_scoring_service import MetricScoringService
 from app.services.product_service import ProductService
-from app.services.registration_service import RegistrationService
 from app.services.submission_service import SubmissionService
 from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.team_service import TeamService
@@ -66,7 +65,6 @@ class AppContainer:
     leaderboard_service: LeaderboardService
     team_service: TeamService
     hackathon_registration_service: HackathonRegistrationService
-    registration_service: RegistrationService
     submission_service: SubmissionService
     evaluation_job_service: EvaluationJobService
     app_settings_service: AppSettingsService
@@ -122,10 +120,6 @@ def build_app_container() -> AppContainer:
         user_service=user_service,
         registrations=hackathon_registration_service,
     )
-    registration_service = RegistrationService(
-        firebase=firebase,
-        user_service=user_service,
-    )
     submission_service = SubmissionService(
         firebase=firebase,
         user_service=user_service,
@@ -144,12 +138,7 @@ def build_app_container() -> AppContainer:
         storage_client=storage_client,
     )
     product_service = ProductService(firebase=firebase)
-    verification_service = VerificationService(
-        firebase=firebase,
-        user_service=user_service,
-        university_service=university_service,
-        product_service=product_service,
-    )
+    verification_service = VerificationService(firebase=firebase, user_service=user_service)
     access_service = AccessService(firebase=firebase)
 
     logger.info("App service container initialized (shared Firebase + GCS clients)")
@@ -167,7 +156,6 @@ def build_app_container() -> AppContainer:
         leaderboard_service=leaderboard_service,
         team_service=team_service,
         hackathon_registration_service=hackathon_registration_service,
-        registration_service=registration_service,
         submission_service=submission_service,
         evaluation_job_service=evaluation_job_service,
         app_settings_service=app_settings_service,
@@ -249,10 +237,6 @@ def get_team_service(request: Request) -> TeamService:
 
 def get_hackathon_registration_service(request: Request) -> HackathonRegistrationService:
     return get_container(request).hackathon_registration_service
-
-
-def get_registration_service(request: Request) -> RegistrationService:
-    return get_container(request).registration_service
 
 
 def get_submission_service(request: Request) -> SubmissionService:

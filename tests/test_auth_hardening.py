@@ -7,7 +7,6 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.middleware import auth_middleware
-from app.models.user_model import ChangePasswordRequest
 from app.utils.auth_cookies import (
     AUTH_COOKIE_NAME,
     CSRF_COOKIE_NAME,
@@ -140,44 +139,11 @@ def test_firebase_token_is_refused():
     user_service.get_user.assert_not_called()
 
 
-def test_change_password_request_current_password_optional():
-    body = ChangePasswordRequest(
-        new_password="newpass1",
-        confirm_new_password="newpass1",
-    )
-    assert body.current_password is None
-
-
-def test_change_password_request_accepts_current_password():
-    body = ChangePasswordRequest(
-        new_password="newpass1",
-        confirm_new_password="newpass1",
-        current_password="oldpass1",
-    )
-    assert body.current_password == "oldpass1"
-
-
-def test_require_current_password_flag(monkeypatch):
-    from app.utils.auth_cookies import require_current_password_on_change
-
-    monkeypatch.setenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", "false")
-    assert require_current_password_on_change() is False
-    monkeypatch.setenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", "true")
-    assert require_current_password_on_change() is True
-
-
 def test_csrf_protection_defaults_to_enabled(monkeypatch):
     from app.utils.auth_cookies import csrf_protection_enabled
 
     monkeypatch.delenv("CSRF_PROTECTION", raising=False)
     assert csrf_protection_enabled() is True
-
-
-def test_require_current_password_defaults_to_enabled(monkeypatch):
-    from app.utils.auth_cookies import require_current_password_on_change
-
-    monkeypatch.delenv("REQUIRE_CURRENT_PASSWORD_ON_CHANGE", raising=False)
-    assert require_current_password_on_change() is True
 
 
 def test_get_csrf_returns_existing_cookie(monkeypatch, admin_user):
@@ -217,16 +183,3 @@ def test_get_csrf_issues_cookie_when_missing(monkeypatch, admin_user):
         assert resp.cookies.get(CSRF_COOKIE_NAME) == token
     finally:
         app.dependency_overrides.clear()
-
-
-def test_login_response_includes_csrf_token_field():
-    from app.models.user_model import LoginResponse
-
-    body = LoginResponse(
-        user_id="u1",
-        email="a@b.com",
-        name="Admin",
-        role="admin",
-        csrf_token="csrf-abc",
-    )
-    assert body.csrf_token == "csrf-abc"

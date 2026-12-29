@@ -5,7 +5,7 @@ Super Admin Application Settings.
     GET  /super-admin/settings/evaluation-routing      -> video worker shares
     PUT  /super-admin/settings/evaluation-routing      -> save video worker shares
     GET  /super-admin/settings/registration            -> OTP toggles and waiting counts
-    PUT  /super-admin/settings/registration            -> turn email/mobile OTP on or off
+    PUT  /super-admin/settings/registration            -> turn the email code on or off per role
     POST /super-admin/settings/registration/release    -> ask the next batch to verify
     GET  /super-admin/settings/auth-service            -> auth service switch
     PUT  /super-admin/settings/auth-service            -> turn the auth service on or off
@@ -191,7 +191,7 @@ async def get_registration_config(
     super_admin: CurrentUser = Depends(get_super_admin_user),
     service: AppSettingsService = Depends(get_app_settings_service),
 ) -> RegistrationStatusResponse:
-    """Per-role email and mobile flags, plus who is waiting and who was already asked."""
+    """Per-role email flags, plus who is waiting and who was already asked."""
     _ = super_admin
     status_payload = await run_sync(service.registration_status)
     return RegistrationStatusResponse(**status_payload)
@@ -204,7 +204,7 @@ async def update_registration_config(
     service: AppSettingsService = Depends(get_app_settings_service),
 ) -> RegistrationStatusResponse:
     """
-    Save email and mobile verification for students, evaluators, and Application Access.
+    Save email verification for students, evaluators, and Application Access.
 
     Saving does not open the login popup. Call release for that.
     """

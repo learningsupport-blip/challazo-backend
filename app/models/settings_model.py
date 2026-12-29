@@ -72,24 +72,22 @@ class AppSettingsResponse(BaseModel):
 
 
 class RoleVerificationSettings(BaseModel):
-    """Email and mobile checks for one kind of account."""
+    """Email check for one kind of account (there is no mobile code)."""
 
     email_verification_enabled: bool = True
-    mobile_verification_enabled: bool = True
 
 
 class RegistrationConfigResponse(BaseModel):
     """Which verification each role must pass.
 
-    ``email_verification_enabled`` and ``mobile_verification_enabled`` repeat the
-    student flags so an older register screen still hides the right buttons.
+    ``email_verification_enabled`` repeats the student flag so an older screen
+    still reads it.
     """
 
     student: RoleVerificationSettings
     evaluator: RoleVerificationSettings
     application_access: RoleVerificationSettings
     email_verification_enabled: bool = True
-    mobile_verification_enabled: bool = True
 
 
 class PublicRegistrationConfigResponse(RegistrationConfigResponse):

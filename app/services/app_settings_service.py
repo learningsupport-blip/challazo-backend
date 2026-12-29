@@ -83,10 +83,7 @@ SETTINGS_DOC_ID = "security"
 REGISTRATION_DOC_ID = "registration"
 _VERIFICATION_ROLE_KEYS = ("student", "evaluator", "application_access")
 _REGISTRATION_ROLES = ("student", "evaluator", "admin", "custom")
-_BOTH_ON = {
-    "email_verification_enabled": True,
-    "mobile_verification_enabled": True,
-}
+_EMAIL_ON = {"email_verification_enabled": True}
 
 
 def role_verification_key(role: str) -> str | None:
@@ -105,28 +102,22 @@ def _channel_pair(raw: Any, fallback: dict[str, bool]) -> dict[str, bool]:
         return dict(fallback)
     return {
         "email_verification_enabled": raw.get("email_verification_enabled", True) is not False,
-        "mobile_verification_enabled": raw.get("mobile_verification_enabled", True) is not False,
     }
 
 
 def normalize_registration_config(doc: dict[str, Any] | None) -> dict[str, Any]:
-    """Role map, with the old two global switches applied when a role is missing.
+    """Role map, with the old global switch applied when a role is missing.
 
     A document saved before per-role checkboxes used ``email_verification_enabled``
-    and ``mobile_verification_enabled`` for students and evaluators together.
-    Those values fill any role block that is not stored yet. A missing document
-    leaves every channel on.
+    for students and evaluators together. That value fills any role block that
+    is not stored yet. A missing document leaves email verification on. A stored
+    ``mobile_verification_enabled`` is ignored: there is no mobile code.
     """
     stored = doc or {}
-    if not stored:
-        fallback = dict(_BOTH_ON)
-    else:
-        fallback = {
-            "email_verification_enabled": stored.get("email_verification_enabled", True)
-            is not False,
-            "mobile_verification_enabled": stored.get("mobile_verification_enabled", True)
-            is not False,
-        }
+    fallback = {
+        "email_verification_enabled": stored.get("email_verification_enabled", True)
+        is not False,
+    }
     student = _channel_pair(stored.get("student"), fallback)
     evaluator = _channel_pair(stored.get("evaluator"), fallback)
     application_access = _channel_pair(stored.get("application_access"), fallback)
@@ -135,33 +126,21 @@ def normalize_registration_config(doc: dict[str, Any] | None) -> dict[str, Any]:
         "evaluator": evaluator,
         "application_access": application_access,
         "email_verification_enabled": student["email_verification_enabled"],
-        "mobile_verification_enabled": student["mobile_verification_enabled"],
     }
 
 
 def channels_for_role(config: dict[str, Any], role: str) -> dict[str, bool]:
-    """Email and mobile flags for this account's role. Unknown roles verify nothing."""
+    """The email flag for this account's role. Unknown roles verify nothing."""
     normalized = normalize_registration_config(config)
     key = role_verification_key(role)
     if key is None:
-        return {
-            "email_verification_enabled": False,
-            "mobile_verification_enabled": False,
-        }
-    block = normalized[key]
-    return {
-        "email_verification_enabled": bool(block["email_verification_enabled"]),
-        "mobile_verification_enabled": bool(block["mobile_verification_enabled"]),
-    }
+        return {"email_verification_enabled": False}
+    return {"email_verification_enabled": bool(normalized[key]["email_verification_enabled"])}
 
 
 def _any_channel_enabled(config: dict[str, Any]) -> bool:
     normalized = normalize_registration_config(config)
-    return any(
-        normalized[key]["email_verification_enabled"]
-        or normalized[key]["mobile_verification_enabled"]
-        for key in _VERIFICATION_ROLE_KEYS
-    )
+    return any(normalized[key]["email_verification_enabled"] for key in _VERIFICATION_ROLE_KEYS)
 
 
 def verification_due_for(user: dict[str, Any], config: dict[str, Any]) -> dict[str, bool]:
@@ -177,7 +156,6 @@ def verification_due_for(user: dict[str, Any], config: dict[str, Any]) -> dict[s
         return {"email": False}
     if user.get("verification_required") is not True:
         return {"email": False}
-    # Email code only: the mobile number is kept as a plain field.
     return {
         "email": channels["email_verification_enabled"] and user.get("email_verified") is False,
     }
@@ -361,7 +339,7 @@ class AppSettingsService:
         }
 
     def get_registration_config(self) -> dict[str, Any]:
-        """Per-role email and mobile flags. A missing document leaves every channel on."""
+        """Per-role email flags. A missing document leaves email verification on."""
         doc = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
         return normalize_registration_config(doc)
 
@@ -386,16 +364,16 @@ class AppSettingsService:
         application_access: dict[str, bool],
         updated_by: str,
     ) -> dict[str, Any]:
-        """Save one email and mobile checkbox pair per role.
+        """Save one email checkbox per role.
 
-        Does not itself ask anyone to verify. The two top-level flags are the
-        student pair, kept so an older client reading the document still works.
+        Does not itself ask anyone to verify. The top-level flag is the student
+        one, kept so an older client reading the document still works.
         """
         now = now_ist_iso()
         existing = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
-        student_pair = _channel_pair(student, _BOTH_ON)
-        evaluator_pair = _channel_pair(evaluator, _BOTH_ON)
-        access_pair = _channel_pair(application_access, _BOTH_ON)
+        student_pair = _channel_pair(student, _EMAIL_ON)
+        evaluator_pair = _channel_pair(evaluator, _EMAIL_ON)
+        access_pair = _channel_pair(application_access, _EMAIL_ON)
         self.firebase.set_document(
             SETTINGS_COLLECTION,
             REGISTRATION_DOC_ID,
@@ -404,7 +382,6 @@ class AppSettingsService:
                 "evaluator": evaluator_pair,
                 "application_access": access_pair,
                 "email_verification_enabled": student_pair["email_verification_enabled"],
-                "mobile_verification_enabled": student_pair["mobile_verification_enabled"],
                 "created_at": existing.get("created_at") or now,
                 "updated_at": now,
                 "updated_by": updated_by,
@@ -433,7 +410,7 @@ class AppSettingsService:
             raise ValueError("batch_size must be between 1 and 500")
         config = self.get_registration_config()
         if not _any_channel_enabled(config):
-            raise ValueError("Turn email or mobile verification on before sending it to users")
+            raise ValueError("Turn email verification on before sending it to users")
         waiting, released = self._verification_queues(config)
         batch = waiting[:batch_size]
         now = now_ist_iso()

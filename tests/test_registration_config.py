@@ -47,16 +47,27 @@ def _user(user_id, *, created_at, email_verified=False, phone_verified=False, ro
     }
 
 
-def test_missing_config_keeps_both_channels_on():
+def test_missing_config_keeps_email_verification_on():
     service = AppSettingsService(firebase=FakeFirebase())
-    both = {"email_verification_enabled": True, "mobile_verification_enabled": True}
+    on = {"email_verification_enabled": True}
     assert service.get_registration_config() == {
-        "student": both,
-        "evaluator": both,
-        "application_access": both,
+        "student": on,
+        "evaluator": on,
+        "application_access": on,
         "email_verification_enabled": True,
-        "mobile_verification_enabled": True,
     }
+
+
+def test_a_stored_mobile_flag_is_ignored():
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "app_settings",
+        "registration",
+        {"student": {"email_verification_enabled": True, "mobile_verification_enabled": True}},
+    )
+    config = AppSettingsService(firebase=firebase).get_registration_config()
+    assert config["student"] == {"email_verification_enabled": True}
+    assert "mobile_verification_enabled" not in config
 
 
 def test_release_asks_the_oldest_waiting_accounts():
@@ -112,7 +123,7 @@ def test_release_asks_the_oldest_waiting_accounts():
     assert firebase.get_document("users", "new")["verification_required"] is True
 
 
-def test_release_refuses_when_both_channels_are_off():
+def test_release_refuses_when_email_verification_is_off():
     firebase = FakeFirebase()
     firebase.set_document(
         "app_settings",
@@ -123,7 +134,7 @@ def test_release_refuses_when_both_channels_are_off():
     try:
         service.release_verification(20, released_by="super-1")
     except ValueError as exc:
-        assert "Turn email or mobile verification on" in str(exc)
+        assert "Turn email verification on" in str(exc)
     else:
         raise AssertionError("expected ValueError")
 
@@ -165,7 +176,7 @@ def test_each_role_uses_its_own_channels():
     status = service.registration_status()
     # Email code only: the evaluator, with email off, has nothing to verify.
     assert status["pending_count"] == 2
-    assert status["student"]["mobile_verification_enabled"] is False
+    assert status["student"] == {"email_verification_enabled": True}
     assert status["evaluator"]["email_verification_enabled"] is False
 
     released_student = {

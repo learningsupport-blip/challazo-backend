@@ -78,7 +78,7 @@ async def complete_staff_profile(
     verification: VerificationService = Depends(get_verification_service),
 ) -> StaffProfileCompleteResponse:
     """
-    Save employee ID after email and mobile are both verified.
+    Save the employee ID and mobile number after the email code is verified.
 
     Works for staff from Firebase and from the auth service. The auth service
     gets the profile first (a user it doesn't have is skipped); if it refuses,
@@ -104,9 +104,9 @@ async def registration_config(
     """
     Public flags for register and Application Access profile screens.
 
-    Read ``student``, ``evaluator``, or ``application_access``. When a channel
-    is false, hide its Verify button. The form still collects the email and
-    mobile number. The two top-level booleans repeat the student flags.
+    Read ``student``, ``evaluator``, or ``application_access``. When the email
+    flag is false, hide its Verify button. The top-level flag repeats the
+    student one.
 
     Student sign-up always needs the email OTP: ``student.email_verification_enabled``
     is always true here and ``student_signup_email_verification_required`` is true.

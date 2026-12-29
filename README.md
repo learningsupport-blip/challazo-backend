@@ -194,7 +194,7 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 |---|---|---|
 | `GET` | `/health` | Process health and IST server time |
 | `GET` | `/` | Welcome payload |
-| `GET` | `/auth/registration-config` | Per-role email and mobile verification flags (student email always true; `student_signup_email_verification_required: true`) |
+| `GET` | `/auth/registration-config` | Per-role email verification flags (student email always true; `student_signup_email_verification_required: true`) |
 | `GET` | `/auth/csrf` | CSRF token for an existing session |
 | `POST` | `/auth/email/send-otp` | Send email OTP (staff profile, account verification) |
 | `POST` | `/auth/email/verify-otp` | Check email OTP |

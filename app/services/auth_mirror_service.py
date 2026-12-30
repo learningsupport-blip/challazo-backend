@@ -2,8 +2,8 @@
 Firestore copy of auth service users.
 
 The rest of the backend reads ``users/{id}``, so an auth service user gets a
-document there with the same id and ``auth_source = "auth_service"``.
-Students follow the auth service. For staff (any other role) Firestore owns
+document there with the same id (``legacy_uid`` for a user migrated from
+Firebase). Students follow the auth service. For staff (any other role) Firestore owns
 the doc: it is filled once, when it is created.
 """
 
@@ -13,7 +13,7 @@ import logging
 import time
 from typing import Any
 
-from app.exceptions import ConflictError, NotFoundError
+from app.exceptions import NotFoundError
 from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.phone import ten_digit_mobile
@@ -23,7 +23,6 @@ from app.utils.time import now_ist_iso
 logger = logging.getLogger(__name__)
 
 USERS = "users"
-AUTH_SOURCE = "auth_service"
 
 # Token claims that are also stored on the mirror. A difference means the
 # mirror is out of date.
@@ -71,9 +70,6 @@ class AuthMirrorService:
         user_id = challazo_user_id(claims)
         auth_id = str(claims.get("sub") or "")
         existing = self.firebase.get_document(USERS, user_id)
-        if existing and existing.get("auth_source") != AUTH_SOURCE:
-            # A Firebase account already owns this id. Never overwrite it.
-            return existing
         if existing and not self._is_stale(existing, claims):
             return existing
 
@@ -108,10 +104,8 @@ class AuthMirrorService:
         Without it, the ``legacy_uid`` that ``GET /internal/users/{id}``
         returns is used, then the auth service id.
 
-        A doc of a Firebase account is returned untouched. A student's doc is
-        created or updated. A staff doc (any other role) gets its fields only
-        when it is created; Firestore owns them after that. Creating one raises
-        409 AUTH_SERVICE_NOT_LINKED when a Firebase account has the same email.
+        A student's doc is created or updated. A staff doc (any other role)
+        gets its fields only when it is created; Firestore owns them after that.
         """
         user_id = user_id or str(remote.get("legacy_uid") or remote.get("id") or "")
         if not user_id:
@@ -119,9 +113,6 @@ class AuthMirrorService:
             return None
         if existing is None:
             existing = self.firebase.get_document(USERS, user_id)
-        if existing and existing.get("auth_source") != AUTH_SOURCE:
-            logger.warning("users/%s belongs to a Firebase account. Not mirroring.", user_id)
-            return existing
 
         now = now_ist_iso()
         staff = is_staff(remote) or (existing is not None and is_staff(existing))
@@ -138,7 +129,6 @@ class AuthMirrorService:
             return {**existing, **fields, "id": user_id}
 
         if staff:
-            self._assert_not_a_firebase_account(remote, user_id)
             fields = staff_mirror_fields(remote)
         else:
             fields = mirror_fields(remote)
@@ -146,29 +136,6 @@ class AuthMirrorService:
         fields["created_at"] = remote.get("created_at") or now
         self.firebase.set_document(USERS, user_id, fields)
         return {**fields, "id": user_id}
-
-    def _assert_not_a_firebase_account(self, remote: dict[str, Any], user_id: str) -> None:
-        """
-        409 AUTH_SERVICE_NOT_LINKED when a Firebase account already has this email.
-
-        A staff user of the auth service without ``legacy_uid`` would otherwise
-        get a second ``users`` document next to their Firebase one, without
-        their role or data. Link them first (``legacy_uid``).
-        """
-        email = str(remote.get("email") or "").strip().lower()
-        if not email:
-            return
-        for doc in self.firebase.query_collection(USERS, "email", "==", email):
-            if doc.get("id") != user_id and doc.get("auth_source") != AUTH_SOURCE:
-                logger.warning(
-                    "Auth service user %s has the email of Firebase account %s",
-                    user_id,
-                    doc.get("id"),
-                )
-                raise ConflictError(
-                    "This account is not linked to its Challazo account yet",
-                    code="AUTH_SERVICE_NOT_LINKED",
-                )
 
     @staticmethod
     def _is_stale(doc: dict[str, Any], claims: dict[str, Any]) -> bool:
@@ -233,7 +200,6 @@ def staff_mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
         "email_verified": bool(remote.get("email_verified")),
         "phone_verified": bool(remote.get("phone_verified")),
         "profile_completed": remote.get("profile_completed") is not False,
-        "auth_source": AUTH_SOURCE,
         "auth_synced_at": int(time.time()),
     }
     if role == "evaluator":
@@ -253,6 +219,5 @@ def mirror_fields(remote: dict[str, Any]) -> dict[str, Any]:
         "mobile_no": _plus_91(remote),
         "profile_completed": remote.get("profile_completed") is not False,
         "approval_status": remote.get("approval_status") or "approved",
-        "auth_source": AUTH_SOURCE,
         "auth_synced_at": int(time.time()),
     }

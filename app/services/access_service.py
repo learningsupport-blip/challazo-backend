@@ -14,7 +14,6 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.models.verification_model import require_strong_password
-from app.services.auth_mirror_service import AUTH_SOURCE
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.time import now_ist_iso
@@ -364,7 +363,6 @@ class AccessService:
             "email_verified": False,
             "phone_verified": False,
             "profile_completed": False,
-            "auth_source": AUTH_SOURCE,
             "created_by": created_by,
             "created_at": now,
             "updated_at": now,

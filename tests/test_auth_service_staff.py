@@ -365,7 +365,7 @@ def test_create_custom_staff_creates_auth_service_user():
     ]
     stored = firebase.get_document("users", STAFF_ID)
     assert stored["role"] == "custom"
-    assert stored["auth_source"] == "auth_service"
+    assert "auth_source" not in stored
     assert firebase.created == []  # no Firebase Auth user
 
 
@@ -741,7 +741,7 @@ def test_mirror_creates_a_staff_doc_like_a_challazo_staff_user():
     assert doc["mobile_no"] == "+919876543210"
     assert doc["profile_completed"] is True
     assert doc["phone_verified"] is True
-    assert doc["auth_source"] == "auth_service"
+    assert "auth_source" not in doc
     assert "approval_status" not in doc
 
 
@@ -782,12 +782,16 @@ def test_mirror_never_overwrites_staff_fields():
     assert saved["role"] == "admin"
 
 
-def test_mirror_returns_a_firebase_staff_doc_untouched():
+def test_mirror_keeps_a_staff_doc_made_before_the_auth_service():
     firebase, mirror = _mirror()
     firebase.set_document("users", "fb-1", {"role": "admin", "email": "a@x.com"})
 
-    assert mirror.save(_remote_staff(), user_id="fb-1") == {"role": "admin", "email": "a@x.com"}
-    assert firebase.get_document("users", "fb-1") == {"role": "admin", "email": "a@x.com"}
+    saved = mirror.save(_remote_staff(), user_id="fb-1")
+
+    doc = firebase.get_document("users", "fb-1")
+    assert (doc["role"], doc["email"]) == ("admin", "a@x.com")
+    assert doc["auth_synced_at"]
+    assert saved["id"] == "fb-1"
 
 
 def test_staff_doc_is_not_stale_over_role_or_profile():
@@ -797,17 +801,6 @@ def test_staff_doc_is_not_stale_over_role_or_profile():
     # A student's doc still follows the token.
     student = {"role": "student", "profile_completed": False}
     assert AuthMirrorService._is_stale(student, {"role": "student", "profile_completed": True})
-
-
-def test_new_staff_doc_with_a_firebase_accounts_email_is_refused():
-    firebase, mirror = _mirror()
-    firebase.set_document("users", "fb-1", {"role": "admin", "email": "sita@example.com"})
-
-    with pytest.raises(ConflictError) as exc:
-        mirror.save(_remote_staff(), user_id="auth-1")
-
-    assert exc.value.code == "AUTH_SERVICE_NOT_LINKED"
-    assert firebase.get_document("users", "auth-1") is None
 
 
 def _sync_roles_client(session):

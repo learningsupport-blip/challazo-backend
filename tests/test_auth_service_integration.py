@@ -792,7 +792,7 @@ def test_admin_from_the_auth_service_must_finish_the_profile():
     assert (user.user_id, user.role, user.email) == (STAFF_ID, "admin", "sita@example.com")
     assert user.profile_completed is False
     assert "overview" in user.permissions
-    assert firebase.get_document("users", STAFF_ID)["auth_source"] == "auth_service"
+    assert "auth_source" not in firebase.get_document("users", STAFF_ID)
     # The first-login profile stays on the backend routes.
     with pytest.raises(HTTPException) as exc:
         auth_middleware._enforce_profile_ready(user, "/admin/overview")
@@ -854,19 +854,6 @@ def test_migrated_super_admin_keeps_their_firebase_profile():
     assert fake.user_calls == []
 
 
-def test_staff_token_with_a_firebase_accounts_email_is_not_linked():
-    key = _rsa_key()
-    firebase = FakeFirebase()
-    firebase.set_document("users", "fb-admin", {"email": "sita@example.com", "role": "admin"})
-    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: _remote_staff()})
-
-    with pytest.raises(AppError) as exc:
-        _authenticate(_staff_token(key, "admin"), firebase, fake)
-
-    assert (exc.value.status_code, exc.value.code) == (409, "AUTH_SERVICE_NOT_LINKED")
-    assert firebase.get_document("users", STAFF_ID) is None
-
-
 def test_invalid_auth_service_token_is_401():
     key = _rsa_key()
     fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
@@ -915,7 +902,7 @@ def test_mirror_writes_backend_fields():
     assert doc["mobile_no"] == "+919876543210"
     assert "mobile_number" not in doc
     assert doc["niat_id"] == "N123"
-    assert doc["auth_source"] == "auth_service"
+    assert "auth_source" not in doc
     assert doc["profile_completed"] is True
     assert doc["created_at"]
 
@@ -936,16 +923,18 @@ def test_older_mirror_docs_still_give_their_mobile():
     assert UserService.to_user_response(STUDENT_ID, old_doc).mobile_no == "+919876543210"
 
 
-def test_mirror_skips_firebase_owned_ids():
+def test_mirror_updates_a_student_doc_made_before_the_auth_service():
     firebase = FakeFirebase()
     mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
-    # Staff are mirrored too now (see test_auth_service_staff.py).
-    assert mirror.save(_remote_user(role="evaluator"))["role"] == "evaluator"
-    firebase.delete_document("users", STUDENT_ID)
+    firebase.set_document(
+        "users", STUDENT_ID, {"email": "old@x.com", "role": "student", "team_name": "Rockets"}
+    )
 
-    firebase.set_document("users", STUDENT_ID, {"email": "fb@x.com", "role": "student"})
     mirror.save(_remote_user())
-    assert firebase.get_document("users", STUDENT_ID)["email"] == "fb@x.com"
+
+    doc = firebase.get_document("users", STUDENT_ID)
+    assert doc["email"] == "asha@example.com"
+    assert doc["team_name"] == "Rockets"  # fields the auth service doesn't have stay
 
 
 def test_stale_mirror_is_refreshed_from_newer_token():
@@ -1054,16 +1043,20 @@ def test_migrated_user_keeps_firebase_id_and_profile():
         "team_name": "Rockets",
     }
     firebase.set_document("users", LEGACY_UID, profile)
-    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    fake = FakeAuthClient(
+        jwks={"keys": [_jwk(key, "k1")]},
+        users={STUDENT_ID: _remote_user(legacy_uid=LEGACY_UID)},
+    )
 
     user = _authenticate(_token(key, legacy_uid=LEGACY_UID), firebase, fake)
 
     assert user.user_id == LEGACY_UID
-    assert user.name == "Asha Rao"
     assert user.batch_id == BATCH_ID
-    assert fake.user_calls == []
-    # The Firebase profile is left exactly as it was; nothing under the new id.
-    assert firebase.get_document("users", LEGACY_UID) == profile
+    # The Firebase-era doc is refreshed from the auth service and keeps its
+    # own fields; nothing is written under the new id.
+    doc = firebase.get_document("users", LEGACY_UID)
+    assert doc["team_name"] == "Rockets"
+    assert doc["auth_synced_at"]
     assert firebase.get_document("users", STUDENT_ID) is None
 
 
@@ -1076,7 +1069,7 @@ def test_migrated_user_without_profile_is_mirrored_under_legacy_uid():
 
     assert user.user_id == LEGACY_UID
     assert fake.user_calls == [STUDENT_ID]  # looked up by the auth service id
-    assert firebase.get_document("users", LEGACY_UID)["auth_source"] == "auth_service"
+    assert firebase.get_document("users", LEGACY_UID)["email"] == "asha@example.com"
     assert firebase.get_document("users", STUDENT_ID) is None
 
 

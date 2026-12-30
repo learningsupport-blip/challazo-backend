@@ -2,7 +2,7 @@
 
 FastAPI service for the Challazo hackathon platform. Students enroll in a published round, submit a demo, and wait for review. Admins assign approved evaluators. Evaluators score with a rubric and can run Gemini on the demo video and an external analyser on a GitHub URL. A super admin approves evaluations. Students see scores and the round leaderboard only after those results are published.
 
-Data lives in **Cloud Firestore**. Videos live in **Google Cloud Storage**. Login uses **Firebase Authentication**. There is no Realtime Database and no Postgres.
+Data lives in **Cloud Firestore**. Videos live in **Google Cloud Storage**. Login is on **challazo-auth-service**; this backend forwards to it and keeps roles in Firestore. There is no Realtime Database and no Postgres.
 
 System design (layers, collections, job flow) is in [docs/architecture.md](docs/architecture.md). Field-level request and response schemas are the OpenAPI document at `/docs` when the API is running in development.
 
@@ -11,7 +11,7 @@ System design (layers, collections, job flow) is in [docs/architecture.md](docs/
 | Concern | Choice |
 |---|---|
 | API | FastAPI, Python ≥ 3.11, Pydantic v2 |
-| Auth | Firebase Identity Toolkit login, Admin SDK token verification, Firestore roles |
+| Auth | challazo-auth-service login (forwarded at `/auth-v2`), RS256 token check against its JWKS, Firestore roles |
 | Database | Cloud Firestore |
 | Files | GCS bucket `EVALUATION_BUCKET_NAME` |
 | Video AI | Vertex / Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash`) |
@@ -139,6 +139,8 @@ challazo-auth-service is the only login (see **Authentication** above).
 - **Deleting a student or an evaluator.** `DELETE /admin/user/{id}` and `DELETE /admin/evaluators/{id}` first call `DELETE /internal/users/{id}` on the auth service, with the Firestore id (the `legacy_uid` of a migrated user); there is no Firebase Auth login to remove. `404 USER_NOT_FOUND` there means the user isn't in the auth service, and the delete goes on. If that fails, nothing is deleted here and the route answers `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT` or `502 AUTH_SERVICE_DELETE_FAILED` (the auth service answered with an error; its status and code are in the message).
 
 ### Moving users to the auth service
+
+A one-time move from the old Firebase logins. It has been run on dev; run it on production before production gets this code.
 
 `scripts/migrate_users_to_auth_service.py` copies every Firebase login to the auth service through `POST /internal/users/import` (`X-Internal-Secret`, at most 500 users per request). It joins the Firebase Auth export and the Firestore `users` collection by uid (`localId` = document id):
 
@@ -452,4 +454,4 @@ flake8 app
 mypy app
 ```
 
-Route handlers are `async`. Firestore, GCS, SMTP, and Identity Toolkit run through `app.utils.async_io.run_sync` so they do not block the event loop.
+Route handlers are `async`. Firestore, GCS, SMTP, and auth service calls run through `app.utils.async_io.run_sync` so they do not block the event loop.

@@ -13,7 +13,7 @@ Students enroll in a published hackathon round (solo or team), submit a demo (vi
 | Concern | Choice |
 |---------|--------|
 | Runtime | FastAPI (Python ≥ 3.11) on Cloud Run |
-| Auth | Firebase Auth (Identity Toolkit login + Admin SDK verify) |
+| Auth | challazo-auth-service (login, sign-up, passwords; RS256 tokens checked against its JWKS), Firestore roles |
 | Database | Cloud Firestore (schemaless; collection names are conventions) |
 | Object storage | GCS (`EVALUATION_BUCKET_NAME`) |
 | Video AI | Vertex / Gemini (`google-genai`, multimodal `gs://` URI) |
@@ -31,7 +31,7 @@ There is **no Postgres**. Firestore is the system of record. Cloud Tasks deliver
 1. **Routes → services → I/O.** Handlers parse HTTP, call a service, map errors. They do not talk to Firestore or Gemini directly.
 2. **`FirebaseService` is the only Firebase Admin client.** Never import `firebase_admin` in routes or domain services.
 3. **One process-scoped container.** `AppContainer` in `app/dependencies.py` is built in lifespan and injected with `Depends`. Constructors still work without the container (tests, scripts).
-4. **Sync I/O off the event loop.** Route handlers are `async def`; Firestore, GCS, SMTP, and Identity Toolkit run through `app.utils.async_io.run_sync` (`asyncio.to_thread`).
+4. **Sync I/O off the event loop.** Route handlers are `async def`; Firestore, GCS, SMTP, and auth service calls run through `app.utils.async_io.run_sync` (`asyncio.to_thread`).
 5. **Roles live on the Firestore user document**, not Firebase custom claims: `student` | `evaluator` | `admin`. Evaluators also have `approval_status`.
 6. **Clients poll.** Video AI and GitHub AI return `202` and persist status on the submission; the SPA polls `GET /submissions/{id}`.
 
@@ -43,29 +43,26 @@ There is **no Postgres**. Firestore is the system of record. Cloud Tasks deliver
 flowchart LR
   SPA["SPA\nChallazo / Vercel"]
   CR["Cloud Run\nchallazo-backend\nasia-south1"]
-  AUTH["Firebase Auth\nIdentity Toolkit"]
+  AUTH["challazo-auth-service\nCloud Run"]
   FS["Cloud Firestore"]
   GCS["GCS\nhackathon-evaluations"]
   GEM["Vertex AI / Gemini"]
   BREVO["Brevo SMTP"]
   GHA["GitHub Analyser\nCloud Run"]
   TASKS["Cloud Tasks\nevaluation-jobs"]
-  PHONE["Firebase Phone Auth"]
 
   SPA -->|"HTTPS, cookie + CSRF"| CR
-  SPA --> PHONE
-  CR --> AUTH
+  CR -->|"/auth-v2 forward, internal API, JWKS"| AUTH
   CR --> FS
   CR --> GCS
   CR --> GEM
   CR --> BREVO
   CR --> GHA
   CR --> TASKS
-  CR --> PHONE
   TASKS -->|"POST /internal/jobs/…"| CR
 ```
 
-The SPA never calls Gemini or the GitHub analyser. Signed GCS PUT URLs let the browser upload video straight to the bucket.
+The SPA never calls Gemini, the GitHub analyser or the auth service directly: logins go through `/auth-v2`. Signed GCS PUT URLs let the browser upload video straight to the bucket.
 
 ---
 

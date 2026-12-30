@@ -73,10 +73,7 @@ async def lifespan(app: FastAPI):
     if seed_on_startup_enabled():
         try:
             logger.info("🌱 Initializing database...")
-            seeder = DatabaseSeeder(
-                firebase=container.firebase,
-                user_service=container.user_service,
-            )
+            seeder = DatabaseSeeder(firebase=container.firebase)
             await run_sync(seeder.seed_all)
             logger.info("Database initialization completed")
         except Exception as e:

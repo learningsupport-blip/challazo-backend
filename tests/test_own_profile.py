@@ -1,5 +1,7 @@
 """Signed-in users update their name. Email and mobile stay unchanged."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from app.exceptions import ConflictError
@@ -9,7 +11,6 @@ from app.services.user_service import UserService
 class FakeFirebase:
     def __init__(self) -> None:
         self.store: dict[tuple[str, str], dict] = {}
-        self.display_names: dict[str, str] = {}
 
     def set_document(self, collection, document_id, data):
         self.store[(collection, document_id)] = dict(data)
@@ -21,10 +22,6 @@ class FakeFirebase:
 
     def update_document(self, collection, document_id, data):
         self.store[(collection, document_id)].update(data)
-        return True
-
-    def update_display_name(self, user_id, display_name):
-        self.display_names[user_id] = display_name
         return True
 
     def query_collection(self, collection, field, operator, value):
@@ -63,14 +60,17 @@ def test_profile_updates_name_and_leaves_email_and_mobile():
             "team_leader_name": "Asha Rao",
         },
     )
-    service = UserService(firebase=firebase)
+    auth_service = MagicMock()
+    service = UserService(firebase=firebase, auth_service=auth_service)
 
     updated = service.update_own_profile("sa", "Challazo", "Owner", "CHZ-2")
     assert updated["name"] == "Challazo Owner"
     assert updated["email"] == "superadmin@challazo.com"
     assert updated["mobile_no"] == "9000000000"
     assert updated["employee_id"] == "CHZ-2"
-    assert firebase.display_names["sa"] == "Challazo Owner"
+    auth_service.try_update_user.assert_called_once_with(
+        "sa", {"first_name": "Challazo", "last_name": "Owner"}
+    )
 
     student = service.update_own_profile("student-1", "Asha", "Nair")
     assert student["name"] == "Asha Nair"

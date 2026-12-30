@@ -13,14 +13,11 @@ from app.models.access_model import (
 )
 from app.services.access_service import AccessService, permission_for_path, permissions_for_request
 from app.services.auth_service_client import AuthServiceClient
-from app.utils.seeder import DEFAULT_SEED_USERS
 
 
 class FakeFirebase:
     def __init__(self) -> None:
         self.store: dict[tuple[str, str], dict] = {}
-        self.auth_users: dict[str, dict] = {}
-        self.next_id = 1
 
     def set_document(self, collection, document_id, data):
         self.store[(collection, document_id)] = dict(data)
@@ -49,32 +46,6 @@ class FakeFirebase:
     def query_collection(self, collection, field, operator, value):
         return [item for item in self.get_collection(collection) if item.get(field) == value]
 
-    def get_user_by_email(self, email):
-        for user in self.auth_users.values():
-            if user["email"] == email:
-                return user
-        return None
-
-    def create_user(self, email, password, display_name=""):
-        user_id = f"user-{self.next_id}"
-        self.next_id += 1
-        self.auth_users[user_id] = {
-            "user_id": user_id,
-            "email": email,
-            "password": password,
-            "display_name": display_name,
-        }
-        return {"user_id": user_id, "email": email}
-
-    def delete_user(self, user_id):
-        self.auth_users.pop(user_id, None)
-        return True
-
-    def update_display_name(self, user_id, display_name):
-        if user_id in self.auth_users:
-            self.auth_users[user_id]["display_name"] = display_name
-        return True
-
 
 class RecordingAuthService(AuthServiceClient):
     """Hands out auth service ids on create and records deletes."""
@@ -93,92 +64,13 @@ class RecordingAuthService(AuthServiceClient):
         self.deleted.append(user_id)
 
 
-def test_seed_users_include_only_super_admin():
-    emails = [user["email"] for user in DEFAULT_SEED_USERS]
-    assert emails == ["superadmin@challazo.in"]
-    assert DEFAULT_SEED_USERS[0]["password"] == "cdNAYAK2000@"
-    assert DEFAULT_SEED_USERS[0]["role"] == "super_admin"
-
-
-def test_existing_super_admin_password_is_updated_once():
-    from app.services.user_service import UserService
-    from app.utils.seeder import DatabaseSeeder
-
-    class AuthUser:
-        uid = "uid-1"
-
-    class Firebase:
-        def __init__(self):
-            self.store: dict[tuple[str, str], dict] = {}
-            self.passwords: list[tuple[str, str]] = []
-
-        def get_user_by_email(self, email):
-            return AuthUser()
-
-        def update_user_password(self, user_id, password):
-            self.passwords.append((user_id, password))
-            return True
-
-        def set_document(self, collection, document_id, data):
-            self.store[(collection, document_id)] = dict(data)
-            return True
-
-        def get_document(self, collection, document_id):
-            doc = self.store.get((collection, document_id))
-            return dict(doc) if doc is not None else None
-
-        def update_document(self, collection, document_id, data):
-            current = self.store.setdefault((collection, document_id), {})
-            current.update(data)
-            return True
-
-    firebase = Firebase()
-    firebase.set_document(
-        "users",
-        "uid-1",
-        {
-            "role": "super_admin",
-            "first_name": "Challazo",
-            "last_name": "Owner",
-            "name": "Challazo Owner",
-            "employee_id": "KEEP-1",
-            "created_at": "2026-01-01T00:00:00+05:30",
-        },
-    )
-    seeder = DatabaseSeeder(firebase=firebase, user_service=UserService(firebase=firebase))
-    seed = next(user for user in DEFAULT_SEED_USERS if user["role"] == "super_admin")
-    seeder.seed_user(seed)
-    assert firebase.passwords == [("uid-1", "cdNAYAK2000@")]
-    stored = firebase.get_document("users", "uid-1")
-    assert stored["name"] == "Challazo Owner"
-    assert stored["employee_id"] == "KEEP-1"
-    seeder.seed_user(seed)
-    assert firebase.passwords == [("uid-1", "cdNAYAK2000@")]
-
-
-def test_retired_bootstrap_admin_is_removed_from_auth_and_firestore():
+def test_startup_seed_makes_no_logins():
     from app.utils.seeder import DatabaseSeeder
 
     firebase = FakeFirebase()
-    firebase.auth_users["old-admin"] = {
-        "uid": "old-admin",
-        "user_id": "old-admin",
-        "email": "admin@nxtwave.co.in",
-    }
-    firebase.set_document(
-        "users",
-        "old-admin",
-        {"email": "admin@nxtwave.co.in", "role": "admin", "name": "Debasis Mohanty"},
-    )
-    firebase.set_document(
-        "users",
-        "kept-admin",
-        {"email": "desk@challazo.com", "role": "admin", "name": "Desk Admin"},
-    )
-    DatabaseSeeder(firebase=firebase)._remove_retired_bootstrap_user("admin@nxtwave.co.in")
-    assert firebase.get_document("users", "old-admin") is None
-    assert "old-admin" not in firebase.auth_users
-    assert firebase.get_document("users", "kept-admin")["email"] == "desk@challazo.com"
+    assert DatabaseSeeder(firebase=firebase).seed_all() is True
+    assert firebase.get_document("roles", "admin")["built_in"] is True
+    assert firebase.get_collection("users") == []
 
 
 def test_application_settings_is_super_admin_only():

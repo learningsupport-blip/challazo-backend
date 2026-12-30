@@ -621,7 +621,9 @@ class UserService:
                 )
             updates["employee_id"] = cleaned
         self.firebase.update_document("users", user_id, updates)
-        self.firebase.update_display_name(user_id, full_name)
+        self.auth_service.try_update_user(
+            user_id, {"first_name": updates["first_name"], "last_name": updates["last_name"]}
+        )
         return {**user, **updates}
 
     def user_exists(self, email: str) -> bool:

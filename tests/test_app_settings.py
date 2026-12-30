@@ -13,6 +13,7 @@ from app.services.app_settings_service import (
     WIPEABLE_COLLECTIONS,
     AppSettingsService,
 )
+from app.services.auth_service_client import AuthServiceCallError
 
 
 def test_change_profile_password_schema_requires_match():
@@ -65,7 +66,10 @@ def test_verify_and_change_profile_password():
 def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch):
     firebase = MagicMock()
     storage_client = MagicMock()
-    service = AppSettingsService(firebase=firebase, storage_client=storage_client)
+    auth_service = MagicMock()
+    service = AppSettingsService(
+        firebase=firebase, storage_client=storage_client, auth_service=auth_service
+    )
 
     salt, digest = AppSettingsService._hash_password(DEFAULT_PROFILE_PASSWORD)
     firebase.get_document.return_value = {
@@ -88,15 +92,6 @@ def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch
 
     firebase.get_collection.side_effect = get_collection
     firebase.delete_documents.side_effect = lambda coll, ids: len(ids)
-    # Auth has Firestore users PLUS an orphan from a previous incomplete wipe.
-    firebase.list_auth_users.return_value = [
-        {"uid": "super-1", "email": "superadmin@challazo.com"},
-        {"uid": "admin-1", "email": "admin@nxtwave.co.in"},
-        {"uid": "student-1", "email": "student@example.com"},
-        {"uid": "eval-1", "email": "eval@example.com"},
-        {"uid": "orphan-auth-1", "email": "debashis.nayak@nxtwave.co.in"},
-    ]
-    firebase.delete_user.return_value = True
     monkeypatch.setenv(
         "EVALUATION_BUCKET_NAME", "nxt-acad-hackathon-hackathon-evaluations"
     )
@@ -131,14 +126,12 @@ def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch
     ]
     assert user_delete_calls
     assert set(user_delete_calls[0].args[1]) == {"admin-1", "student-1", "eval-1"}
-    assert result["deleted_counts"]["firebase_auth_non_admin"] == 4
-    assert {c.args[0] for c in firebase.delete_user.call_args_list} == {
+    assert result["deleted_counts"]["auth_service_non_admin"] == 3
+    assert {c.args[0] for c in auth_service.delete_user.call_args_list} == {
         "admin-1",
         "student-1",
         "eval-1",
-        "orphan-auth-1",
     }
-    assert "super-1" not in {c.args[0] for c in firebase.delete_user.call_args_list}
 
     prompt_delete_calls = [
         c
@@ -154,3 +147,34 @@ def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch
         c.args[0] == "ai_evaluation_prompts" and c.args[1] in ("checklist", "analyze_video")
         for c in firebase.set_document.call_args_list
     )
+
+
+def test_reset_goes_on_when_an_auth_service_delete_fails(monkeypatch):
+    firebase = MagicMock()
+    auth_service = MagicMock()
+    auth_service.delete_user.side_effect = [
+        AuthServiceCallError("down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502),
+        None,
+    ]
+    service = AppSettingsService(firebase=firebase, auth_service=auth_service)
+    salt, digest = AppSettingsService._hash_password(DEFAULT_PROFILE_PASSWORD)
+    firebase.get_document.return_value = {
+        "profile_password_salt": salt,
+        "profile_password_hash": digest,
+    }
+    users = [
+        {"id": "super-1", "role": "super_admin"},
+        {"id": "a", "role": "admin"},
+        {"id": "b", "role": "student"},
+    ]
+    firebase.get_collection.side_effect = lambda name: users if name == "users" else []
+    firebase.delete_documents.side_effect = lambda coll, ids: len(ids)
+    monkeypatch.delenv("EVALUATION_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("VIDEO_BUCKET_NAME", raising=False)
+
+    result = service.reset_database(
+        DEFAULT_PROFILE_PASSWORD, preserve_user_id="super-1", confirm_phrase="RESET"
+    )
+
+    assert result["deleted_counts"]["users_non_admin"] == 2
+    assert result["deleted_counts"]["auth_service_non_admin"] == 1

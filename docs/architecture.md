@@ -500,8 +500,8 @@ GitHub AI currently runs as an in-process background task on the evaluate-github
 
 | System | Role | Config |
 |--------|------|--------|
-| Firebase Auth | Login, phone verify, Admin token verify, user CRUD | `FIREBASE_*` |
-| Firestore | All metadata | same service account |
+| challazo-auth-service | Login, sign-up, passwords, token keys (JWKS), user create/update/delete | `AUTH_SERVICE_URL`, `AUTH_SERVICE_INTERNAL_SECRET`, `AUTH_SERVICE_ISSUER` |
+| Firestore | All metadata | `FIREBASE_*` service account |
 | GCS | Videos, banners, signed URLs | `EVALUATION_BUCKET_NAME` |
 | Gemini | Checklist, video scores, GitHub context | `GEMINI_MODEL`, `GOOGLE_CLOUD_LOCATION`, `GEMINI_ENTERPRISE` |
 | GitHub analyser | Repo score | `GITHUB_AI_EVALUATION_URL` |

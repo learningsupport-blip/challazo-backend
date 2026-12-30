@@ -104,32 +104,6 @@ def test_session_cookie_lasts_one_day():
     assert CSRF_COOKIE_MAX_AGE == AUTH_COOKIE_MAX_AGE
 
 
-def test_verify_auth_token_accepts_session_cookie_or_id_token():
-    from firebase_admin import auth as firebase_auth
-
-    from app.services.firebase import FirebaseService
-
-    service = FirebaseService.__new__(FirebaseService)
-    service._auth = MagicMock()
-    service._auth.verify_session_cookie.return_value = {"uid": "session-user"}
-
-    assert service.verify_auth_token("session.jwt.here")["uid"] == "session-user"
-    service._auth.verify_id_token.assert_not_called()
-
-    service._auth.verify_session_cookie.side_effect = firebase_auth.InvalidSessionCookieError(
-        "not a session cookie"
-    )
-    service._auth.verify_id_token.return_value = {"uid": "bearer-user"}
-    assert service.verify_auth_token("id.jwt.here")["uid"] == "bearer-user"
-
-    service._auth.verify_session_cookie.side_effect = firebase_auth.ExpiredSessionCookieError(
-        "expired",
-        None,
-    )
-    with pytest.raises(ValueError, match="Session has expired"):
-        service.verify_auth_token("old.session.cookie")
-
-
 def test_firebase_token_is_refused():
     user_service = MagicMock()
     with pytest.raises(HTTPException) as exc:

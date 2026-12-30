@@ -32,7 +32,7 @@ app/
   models/              # request and response schemas
   routes/              # HTTP handlers
   services/            # business logic; FirebaseService is the only Admin SDK client
-  utils/seeder.py      # startup Super Admin
+  utils/seeder.py      # startup roles, products, Profile Password
 docs/architecture.md   # system design
 tests/                 # pytest
 Dockerfile             # Cloud Run, port 8080
@@ -82,19 +82,11 @@ When `ENVIRONMENT` is not `production`, interactive docs are on:
 
 ### Startup seed
 
-`SEED_ON_STARTUP=true` (the local default) creates one Super Admin if that account is missing:
+`SEED_ON_STARTUP=true` (the local default) makes sure the built-in Admin and Student roles, the Profile Password and the default products exist: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL), each only when no product with that name exists.
 
-| Field | Value |
-|---|---|
-| Email | `superadmin@challazo.in` |
-| Role | `super_admin` |
-| Password | `password` on that user in `app/utils/seeder.py` |
+No logins are seeded here. The auth service seeds the Super Admin (`SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` in its own settings), and the Firestore `users` doc is created on that account's first login. Set `SEED_ON_STARTUP=false` in production. A seed failure is logged and does not stop the process.
 
-It also creates the default products when no product with that name exists: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL).
-
-The seed does not create sample students, evaluators, or AI prompts. Admins are created later from Application Access. A previous bootstrap login `admin@nxtwave.co.in` is deleted on startup if it still exists. Set `SEED_ON_STARTUP=false` in production after the Super Admin exists. A seed failure is logged and does not stop the process.
-
-This process writes to the Firebase project in `.env`. A local run against a shared project creates that Super Admin there.
+This process writes to the Firebase project in `.env`.
 
 ## Roles
 
@@ -365,7 +357,7 @@ Direct browser upload needs GCS CORS that includes the frontend origin. The buck
 | `/admin/auth-service/sync-catalog` | super admin | Send all products, universities and batches to the auth service |
 | `/admin/auth-service/sync-roles` | super admin | Send all custom roles to the auth service |
 
-`POST /super-admin/settings/reset-database` and hackathon delete remove Firestore data for that action. Treat them as production-destructive.
+`POST /super-admin/settings/reset-database` and hackathon delete remove Firestore data for that action. Reset also deletes every login except Super Admin from the auth service (`DELETE /internal/users/{id}` per user; a failure is logged and the reset goes on). Treat them as production-destructive.
 
 ### Internal jobs
 

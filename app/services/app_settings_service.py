@@ -15,6 +15,7 @@ from typing import Any
 from google.cloud import storage
 
 from app.models.settings_model import RESET_CONFIRM_PHRASE
+from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.email_service import MAIL_COLLECTION
 from app.services.evaluation_routing import (
     COMPANY_KEY,
@@ -168,9 +169,11 @@ class AppSettingsService:
         self,
         firebase: FirebaseService | None = None,
         storage_client: storage.Client | None = None,
+        auth_service: AuthServiceClient | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.storage_client = storage_client
+        self.auth_service = auth_service or AuthServiceClient()
 
     def get_settings_public(self) -> dict[str, Any]:
         """Flags for the Application Settings UI (never returns the password)."""
@@ -179,7 +182,7 @@ class AppSettingsService:
         bucket = resolve_evaluation_bucket_name()
         wipeable = list(WIPEABLE_COLLECTIONS) + [
             "users (except super admin)",
-            "firebase_auth (except super admin)",
+            "auth service logins (except super admin)",
         ]
         if bucket:
             wipeable.append(f"gcs objects in gs://{bucket}")
@@ -531,8 +534,8 @@ class AppSettingsService:
 
         Preserves:
         - ``app_settings/security`` (Profile Password)
-        - Firestore ``users`` with ``role == super_admin``
-        - Matching Firebase Auth accounts
+        - Firestore ``users`` with ``role == super_admin``, and their auth
+          service logins
         - Built-in Admin and Student role documents (rewritten after the wipe)
         - The GCS bucket itself (only objects are deleted)
         """
@@ -553,42 +556,30 @@ class AppSettingsService:
 
         # Keep only Super Admin. Admin, custom, evaluator, and student accounts go.
         users = self.firebase.get_collection("users")
-        preserve_auth_uids = {
+        preserved_ids = {
             u["id"] for u in users if u.get("id") and u.get("role") == "super_admin"
         }
         if preserve_user_id:
             caller = next((u for u in users if u.get("id") == preserve_user_id), None)
             if caller and caller.get("role") == "super_admin":
-                preserve_auth_uids.add(preserve_user_id)
+                preserved_ids.add(preserve_user_id)
 
         non_admin_ids = [
-            u["id"] for u in users if u.get("id") and u["id"] not in preserve_auth_uids
+            u["id"] for u in users if u.get("id") and u["id"] not in preserved_ids
         ]
         deleted_counts["users_non_admin"] = self.firebase.delete_documents("users", non_admin_ids)
 
-        # Wipe Firebase Auth for everyone except preserved admins — including
-        # Auth-only orphans left from earlier resets (no Firestore doc).
+        # Their logins go from the auth service too (by the Firestore id; the
+        # auth service also finds a migrated user by legacy_uid). A failure is
+        # logged and the reset goes on.
         auth_deleted = 0
-        try:
-            auth_users = self.firebase.list_auth_users()
-        except Exception as exc:
-            logger.warning("Could not list Firebase Auth users during reset: %s", exc)
-            auth_users = [{"uid": uid} for uid in non_admin_ids]
-
-        for auth_user in auth_users:
-            uid = auth_user.get("uid")
-            if not uid or uid in preserve_auth_uids:
-                continue
+        for uid in non_admin_ids:
             try:
-                if self.firebase.delete_user(uid):
-                    auth_deleted += 1
-            except Exception as exc:
-                logger.warning(
-                    "Failed to delete Firebase Auth user %s during reset: %s",
-                    uid,
-                    exc,
-                )
-        deleted_counts["firebase_auth_non_admin"] = auth_deleted
+                self.auth_service.delete_user(uid)
+                auth_deleted += 1
+            except AuthServiceCallError as exc:
+                logger.warning("Failed to delete auth service user %s during reset: %s", uid, exc)
+        deleted_counts["auth_service_non_admin"] = auth_deleted
 
         # Wipe submission videos + hackathon banners from the evaluation bucket.
         bucket_name = resolve_evaluation_bucket_name()
@@ -613,7 +604,7 @@ class AppSettingsService:
         preserved = [
             "app_settings/security",
             "users (role=super_admin)",
-            "firebase_auth (super_admin)",
+            "auth service logins (super_admin)",
             "roles (built-in Admin and Student)",
         ]
         if bucket_name:

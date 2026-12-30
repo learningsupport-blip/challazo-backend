@@ -366,7 +366,6 @@ def test_create_custom_staff_creates_auth_service_user():
     stored = firebase.get_document("users", STAFF_ID)
     assert stored["role"] == "custom"
     assert "auth_source" not in stored
-    assert firebase.created == []  # no Firebase Auth user
 
 
 def test_create_staff_sends_exactly_what_the_auth_service_takes():
@@ -583,7 +582,6 @@ def test_failed_auth_service_delete_keeps_the_staff_user():
         service.delete_staff_user("staff-1", "super-1")
 
     assert firebase.get_document("users", "staff-1") is not None
-    assert firebase.deleted_users == []
 
 
 def test_staff_routes_return_the_auth_service_error():
@@ -693,7 +691,6 @@ def test_failed_evaluator_delete_keeps_the_evaluator():
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_UNAVAILABLE"
     assert firebase.get_document("users", "eval-1") is not None
-    assert firebase.deleted_users == []
 
 
 # ----- mirror ----------------------------------------------------------------

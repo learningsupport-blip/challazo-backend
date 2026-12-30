@@ -419,7 +419,6 @@ class AccessService:
             update["custom_role_id"] = custom_role_id
 
         self.firebase.update_document("users", user_id, update)
-        self.firebase.update_display_name(user_id, display_name)
         pushed: dict[str, Any] = {"first_name": first_name, "last_name": last_name}
         if "role" in update:
             pushed.update(auth_service_role(update["role"], update["custom_role_id"]))

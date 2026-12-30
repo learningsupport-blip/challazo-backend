@@ -49,14 +49,14 @@ Layered, with a strict dependency direction: **routes → services → `Firebase
 
 - **`app/main.py`** — app factory, CORS allow-list, global `AppError` / `ValueError`→400 / `Exception`→500 handlers, and a `lifespan` that builds `AppContainer` and optionally runs `DatabaseSeeder`.
 - **`app/routes/`** — `auth`, `admin`, `hackathon`, `teams`, `submissions`, `theme`, `university`, `product`, `evaluation_requirement`, `evaluation_prompt`, `metric_scoring`, `settings`, `internal_jobs`.
-- **`app/services/`** — business logic. `FirebaseService` is the only thing that touches Firestore/Firebase Auth directly; all other services depend on it.
+- **`app/services/`** — business logic. `FirebaseService` is the only thing that touches Firestore directly; all other services depend on it. It has no Firebase Auth helpers.
 - **`app/models/`** — Pydantic request/response schemas.
 - **`app/middleware/auth_middleware.py`** — FastAPI dependencies, not ASGI middleware.
 - **`app/dependencies.py`** — process-scoped `AppContainer` injected via `Depends`.
 
 ### Firebase access pattern
 
-`FirebaseService` (`app/services/firebase.py`) is a **singleton** (`__new__` + `_initialized` guard) that initializes the Firebase Admin SDK from env vars (credentials assembled from `FIREBASE_*` env vars; `FIREBASE_PRIVATE_KEY` has its `\n` escapes un-escaped at runtime). It exposes generic Firestore helpers (`set/get/update/delete_document`, `get_collection`, `query_collection`, `batch_write`) and Auth helpers. **Never import `firebase_admin` directly in routes/services — go through `FirebaseService`.** Firestore is schemaless; collection names (`users`, `hackathons`, `submissions`, …) are conventions. Full list: [docs/architecture.md](docs/architecture.md).
+`FirebaseService` (`app/services/firebase.py`) is a **singleton** (`__new__` + `_initialized` guard) that initializes the Firebase Admin SDK from env vars (credentials assembled from `FIREBASE_*` env vars; `FIREBASE_PRIVATE_KEY` has its `\n` escapes un-escaped at runtime). It exposes generic Firestore helpers (`set/get/update/delete_document`, `get_collection`, `query_collection`, `batch_write`) (no Auth helpers: logins are on the auth service). **Never import `firebase_admin` directly in routes/services — go through `FirebaseService`.** Firestore is schemaless; collection names (`users`, `hackathons`, `submissions`, …) are conventions. Full list: [docs/architecture.md](docs/architecture.md).
 
 ### Authentication & authorization
 
@@ -78,7 +78,7 @@ Gemini receives the GCS `gs://` URI (no re-download). GCS layout: `submissions/{
 
 ### Startup seeding
 
-`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures default admin / evaluator / student accounts. Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
+`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures the built-in roles, default products and Profile Password. It seeds no logins: the auth service seeds the Super Admin. Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
 
 ## Configuration
 

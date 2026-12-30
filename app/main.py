@@ -30,6 +30,7 @@ from app.routes import (
     theme,
     university,
 )
+from app.services.auth_service_client import missing_auth_service_settings
 from app.utils.async_io import run_sync
 from app.utils.cors_config import (
     api_docs_enabled,
@@ -63,6 +64,10 @@ async def lifespan(app: FastAPI):
     """
     # Startup
     logger.info("🚀 FastAPI application starting...")
+
+    missing = missing_auth_service_settings()
+    if missing:
+        raise RuntimeError(f"Missing required settings: {', '.join(missing)}")
 
     # Phase 9: shared Firebase / GCS / service graph (request-immutable singletons).
     from app.dependencies import init_app_container

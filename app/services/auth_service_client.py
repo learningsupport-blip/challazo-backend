@@ -1,8 +1,8 @@
 """
 HTTP client for challazo-auth-service.
 
-Everything is off while ``AUTH_SERVICE_URL`` is empty. The internal API is
-called with the ``X-Internal-Secret`` header.
+``AUTH_SERVICE_URL`` and ``AUTH_SERVICE_INTERNAL_SECRET`` are required (checked
+at startup). The internal API is called with the ``X-Internal-Secret`` header.
 """
 
 from __future__ import annotations
@@ -44,6 +44,11 @@ TAKEN_MESSAGES = {
 
 def auth_service_url() -> str:
     return os.getenv("AUTH_SERVICE_URL", "").strip().rstrip("/")
+
+
+def missing_auth_service_settings() -> list[str]:
+    names = ["AUTH_SERVICE_URL", "AUTH_SERVICE_INTERNAL_SECRET"]
+    return [name for name in names if not os.getenv(name, "").strip()]
 
 
 def auth_service_issuer() -> str:

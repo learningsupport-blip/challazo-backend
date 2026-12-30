@@ -83,7 +83,8 @@ Gemini receives the GCS `gs://` URI (no re-download). GCS layout: `submissions/{
 ## Configuration
 
 All config is env-driven (`.env` locally, Cloud Run secrets/env in prod — see `.env.example`). Key vars:
-- **Auth/Firestore:** `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY` (required for login).
+- **Firestore:** `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`.
+- **Auth service (required, checked at startup):** `AUTH_SERVICE_URL`, `AUTH_SERVICE_INTERNAL_SECRET`; `AUTH_SERVICE_ISSUER` (default `challazo-auth-service`). Cloud Build stops when `_AUTH_SERVICE_URL` is empty.
 - **Evaluation:** `GOOGLE_CLOUD_PROJECT` (falls back to `FIREBASE_PROJECT_ID`), `GOOGLE_CLOUD_LOCATION`, `EVALUATION_BUCKET_NAME` (falls back to `VIDEO_BUCKET_NAME`), `GEMINI_MODEL` (default `gemini-3.5-flash`).
 
 ## Deployment

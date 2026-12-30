@@ -114,8 +114,9 @@ flowchart TB
 
 Startup (`lifespan`):
 
-1. `init_app_container(app)` — Firebase, GCS client, all domain services.
-2. Optional `DatabaseSeeder` when `SEED_ON_STARTUP` is true (default locally; false in production Cloud Build). Seed failures are logged and **do not** abort startup.
+1. Stop with `RuntimeError` when `AUTH_SERVICE_URL` or `AUTH_SERVICE_INTERNAL_SECRET` is empty.
+2. `init_app_container(app)` — Firebase, GCS client, all domain services.
+3. Optional `DatabaseSeeder` when `SEED_ON_STARTUP` is true (default locally; false in production Cloud Build). Seed failures are logged and **do not** abort startup.
 
 ---
 
@@ -527,6 +528,7 @@ Cloud Run: **1 GiB / 1 CPU / 3600s timeout**, `--allow-unauthenticated` (auth is
 
 ```text
 Cloud Build (cloudbuild.yaml)
+  → stop if _AUTH_SERVICE_URL is empty
   → Artifact Registry asia-south1
   → ensure GCS bucket + CORS
   → ensure Cloud Tasks queue evaluation-jobs

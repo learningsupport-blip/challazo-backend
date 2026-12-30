@@ -383,7 +383,10 @@ Required before startup:
 | `FIREBASE_PROJECT_ID` | Firebase / GCP project |
 | `FIREBASE_PRIVATE_KEY` | Service account private key. Keep `\n` escapes; the app turns them into newlines |
 | `FIREBASE_CLIENT_EMAIL` | Service account email |
-| `FIREBASE_WEB_API_KEY` | Identity Toolkit key used by `POST /auth/login`. Firebase console → Project settings → General → Web API key |
+| `AUTH_SERVICE_URL` | challazo-auth-service base URL (local: `http://localhost:8090`) |
+| `AUTH_SERVICE_INTERNAL_SECRET` | Sent as `X-Internal-Secret`. Same value as the auth service's `INTERNAL_API_SECRET` |
+
+The app does not start while `AUTH_SERVICE_URL` or `AUTH_SERVICE_INTERNAL_SECRET` is empty (`Missing required settings: ...`).
 
 `FIREBASE_PRIVATE_KEY_ID` and `FIREBASE_CLIENT_ID` are optional and match the service account JSON. Firestore does not use a Realtime Database URL.
 
@@ -398,15 +401,13 @@ Required before startup:
 | `ALLOWED_ORIGINS` | localhost and the Vercel app | CORS allow-list, credentials on |
 | `COOKIE_SAMESITE` | `lax` | `none` for cross-origin HTTPS |
 | `CSRF_PROTECTION` | `true` | Require `X-CSRF-Token` on mutations |
-| `SEED_ON_STARTUP` | `true` | Create the Super Admin |
+| `SEED_ON_STARTUP` | `true` | Seed the built-in roles, products and Profile Password |
 | `EVALUATION_JOB_MODE` | `auto` | Cloud Tasks when queue, target, and secret are set; otherwise in-process |
 | `EMAIL_PROVIDER` | console in development | `smtp` (Brevo) or `firestore` |
 | `GITHUB_AI_EVALUATION_URL` | analyser Cloud Run URL | GitHub scoring service |
 | `OTP_PEPPER` | `FIREBASE_PROJECT_ID` | Hash pepper for email OTPs |
 | `OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` | Per inbox |
 | `OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` | Shared campus NAT. `0` disables the IP cap |
-| `AUTH_SERVICE_URL` | empty (off) | challazo-auth-service base URL. Empty turns `/auth-v2`, auth service tokens and catalog sync off |
-| `AUTH_SERVICE_INTERNAL_SECRET` | — | Sent as `X-Internal-Secret`. Same value as the auth service's `INTERNAL_API_SECRET` |
 | `AUTH_SERVICE_ISSUER` | `challazo-auth-service` | Expected `iss` of auth service tokens |
 
 Brevo (production email): `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the SMTP key), and `SMTP_FROM` set to a verified sender. `SMTP_FROM_NAME` defaults to `Challazo`.
@@ -431,9 +432,9 @@ Cloud Build substitutions (override per trigger):
 | `_GITHUB_AI_EVALUATION_URL` | GitHub analyser URL |
 | `_OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` |
 | `_OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` |
-| `_AUTH_SERVICE_URL` | empty, so production stays off. Set it on the dev trigger |
+| `_AUTH_SERVICE_URL` | empty. Required: the build stops at its first step until the trigger sets it |
 
-Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`. When `_AUTH_SERVICE_URL` is set, `INTERNAL_API_SECRET` is also mounted as `AUTH_SERVICE_INTERNAL_SECRET`, so that secret must exist in the project.
+Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `INTERNAL_API_SECRET` (mounted as `AUTH_SERVICE_INTERNAL_SECRET`, same value as on the auth service). `FIREBASE_WEB_API_KEY` is no longer used and can be deleted once production runs this code.
 
 The image does not contain `.env`. Production config is Secret Manager plus `--set-env-vars` in `cloudbuild.yaml`.
 

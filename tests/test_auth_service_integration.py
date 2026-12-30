@@ -15,7 +15,6 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.dependencies import (
-    get_app_settings_service,
     get_product_service,
     get_university_service,
     get_user_service,
@@ -28,7 +27,6 @@ from app.models.product_model import ProductCreateRequest, ProductUpdateRequest
 from app.models.university_model import BatchCreateRequest, UniversityCreateRequest
 from app.models.user_model import CurrentUser
 from app.routes import auth_v2
-from app.services.app_settings_service import AppSettingsService
 from app.services.auth_mirror_service import AuthMirrorService, plain_id
 from app.services.auth_service_client import (
     AuthServiceCallError,
@@ -130,6 +128,7 @@ class FakeAuthClient(AuthServiceClient):
         self.users = users or {}
         self.jwks_calls = 0
         self.user_calls: list[str] = []
+        self.email_calls: list[str] = []
         self.forwarded: list[dict] = []
         self.reply = ForwardedResponse(status_code=200, body=b"{}", content_type="application/json")
         self.pushed: list[tuple[str, dict]] = []
@@ -145,6 +144,10 @@ class FakeAuthClient(AuthServiceClient):
     def fetch_user(self, user_id):
         self.user_calls.append(user_id)
         return self.users.get(user_id)
+
+    def fetch_user_by_email(self, email):
+        self.email_calls.append(email)
+        return next((u for u in self.users.values() if u.get("email") == email), None)
 
     def forward(self, method, path, *, params=None, body=None, headers=None):
         self.forwarded.append(
@@ -180,56 +183,6 @@ def _set_cookies(response) -> dict[str, SimpleCookie]:
     return cookies
 
 
-# ----- switch ----------------------------------------------------------------
-
-
-def test_switch_is_off_by_default():
-    service = AppSettingsService(firebase=FakeFirebase())
-    setting = service.get_auth_service_setting()
-    assert setting["use_auth_service"] is False
-    assert setting["auth_service_configured"] is True
-    assert service.use_auth_service() is False
-
-
-def test_switch_cannot_turn_on_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    service = AppSettingsService(firebase=FakeFirebase())
-    with pytest.raises(AppError) as exc:
-        service.set_auth_service_setting(True, "super-1")
-    assert exc.value.code == "AUTH_SERVICE_NOT_CONFIGURED"
-    # Turning it off is always allowed.
-    assert service.set_auth_service_setting(False, "super-1")["use_auth_service"] is False
-
-
-def test_switch_on_and_public_auth_mode(monkeypatch):
-    service = AppSettingsService(firebase=FakeFirebase())
-    saved = service.set_auth_service_setting(True, "super-1")
-    assert saved["use_auth_service"] is True
-    assert saved["updated_by"] == "super-1"
-
-    app.dependency_overrides[get_app_settings_service] = lambda: service
-    client = TestClient(app)
-    assert client.get("/auth-mode").json() == {"use_auth_service": True}
-
-    # The URL going away turns the frontend back to the old login.
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    assert client.get("/auth-mode").json() == {"use_auth_service": False}
-
-
-def test_super_admin_settings_route_refuses_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    service = AppSettingsService(firebase=FakeFirebase())
-    app.dependency_overrides[get_app_settings_service] = lambda: service
-    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
-        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
-    )
-    client = TestClient(app)
-    response = client.put("/super-admin/settings/auth-service", json={"use_auth_service": True})
-    assert response.status_code == 400
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
-    assert client.get("/super-admin/settings/auth-service").json()["use_auth_service"] is False
-
-
 # ----- forwarding ------------------------------------------------------------
 
 
@@ -237,15 +190,6 @@ def _proxy_client(fake: FakeAuthClient, mirror=None) -> TestClient:
     app.dependency_overrides[auth_v2.get_auth_service_client] = lambda: fake
     app.dependency_overrides[auth_v2.get_auth_mirror] = lambda: mirror or MagicMock()
     return TestClient(app)
-
-
-def test_forward_returns_503_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    fake = FakeAuthClient()
-    response = _proxy_client(fake).post("/auth-v2/login", json={})
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_DISABLED"
-    assert fake.forwarded == []
 
 
 def test_forward_login_sets_session_and_rewrites_refresh_cookie():
@@ -413,6 +357,186 @@ def test_pending_evaluator_login_is_refused_by_the_auth_service():
     assert response.json()["detail"]["code"] == "EVALUATOR_PENDING"
     assert "access_token" not in _set_cookies(response)
     mirror.sync_user.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["profile/start", "profile/complete"])
+def test_auth_service_staff_profile_is_refused(path):
+    fake = FakeAuthClient()
+
+    response = _proxy_client(fake).post(f"/auth-v2/{path}", json={})
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "NOT_FOUND"
+    assert fake.forwarded == []
+
+
+EVALUATOR_ID = "7d3f1c2e-0b4a-4c1d-9e8f-123456789abc"
+EMAIL_TAKEN_BODY = b'{"detail":{"code":"EMAIL_TAKEN","message":"Email already exists"}}'
+
+
+def _evaluator_signup_reply():
+    return ForwardedResponse(
+        status_code=200,
+        body=json.dumps(
+            {
+                "user_id": EVALUATOR_ID,
+                "email": "ravi@nxtwave.co.in",
+                "name": "Ravi Kumar",
+                "role": "evaluator",
+                "approval_status": "pending",
+                "access_token": None,
+                "message": "Evaluator registration submitted.",
+            }
+        ).encode(),
+        content_type="application/json",
+    )
+
+
+def _remote_evaluator(**overrides):
+    user = {
+        "id": EVALUATOR_ID,
+        "legacy_uid": None,
+        "first_name": "Ravi",
+        "last_name": "Kumar",
+        "email": "ravi@nxtwave.co.in",
+        "role": "evaluator",
+        "approval_status": "pending",
+        "employee_id": "NW0001",
+        "mobile_number": "9876543210",
+        "profile_completed": True,
+    }
+    user.update(overrides)
+    return user
+
+
+def _evaluator_signup(fake, firebase):
+    mirror = AuthMirrorService(firebase=firebase, client=fake)
+    return _proxy_client(fake, mirror).post(
+        "/auth-v2/register/evaluator/complete",
+        json={"email": "Ravi@nxtwave.co.in", "password": "Secret123"},
+    )
+
+
+def test_evaluator_signup_is_mirrored_as_pending():
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator()})
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert fake.user_calls == [EVALUATOR_ID]
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+    assert doc["employee_id"] == "NW0001"
+    assert doc["mobile_no"] == "+919876543210"
+
+
+def test_evaluator_signup_is_saved_from_the_answer_when_the_fetch_fails():
+    fake = FakeAuthClient()  # GET /internal/users/{id} finds nothing
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["email"] == "ravi@nxtwave.co.in"
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+
+
+def test_evaluator_signup_asks_to_try_again_when_nothing_is_saved():
+    fake = FakeAuthClient()
+    fake.reply = _evaluator_signup_reply()
+    firebase = FakeFirebase()
+    firebase.set_document = MagicMock(side_effect=RuntimeError("Firestore down"))
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "EVALUATOR_NOT_SAVED"
+
+
+def test_evaluator_signup_retry_after_email_taken_is_a_success():
+    # The first try saved the evaluator, but its answer never reached the user.
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=409,
+        body=EMAIL_TAKEN_BODY,
+        content_type="application/json",
+    )
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "users",
+        EVALUATOR_ID,
+        {
+            "email": "ravi@nxtwave.co.in",
+            "name": "Ravi Kumar",
+            "role": "evaluator",
+            "approval_status": "pending",
+        },
+    )
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == EVALUATOR_ID
+    assert response.json()["approval_status"] == "pending"
+
+
+def test_evaluator_signup_retry_finds_the_evaluator_by_email():
+    # The first try saved nothing in Firestore; the auth service has the evaluator.
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator()})
+    fake.reply = ForwardedResponse(
+        status_code=409, body=EMAIL_TAKEN_BODY, content_type="application/json"
+    )
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == EVALUATOR_ID
+    assert response.json()["name"] == "Ravi Kumar"
+    assert fake.email_calls == ["ravi@nxtwave.co.in"]
+    doc = firebase.get_document("users", EVALUATOR_ID)
+    assert doc["role"] == "evaluator"
+    assert doc["approval_status"] == "pending"
+
+
+def test_email_taken_by_an_approved_evaluator_is_passed_on():
+    fake = FakeAuthClient(users={EVALUATOR_ID: _remote_evaluator(approval_status="approved")})
+    fake.reply = ForwardedResponse(
+        status_code=409, body=EMAIL_TAKEN_BODY, content_type="application/json"
+    )
+    firebase = FakeFirebase()
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EMAIL_TAKEN"
+    assert firebase.get_document("users", EVALUATOR_ID) is None
+
+
+def test_email_taken_by_anyone_else_is_passed_on():
+    fake = FakeAuthClient()
+    fake.reply = ForwardedResponse(
+        status_code=409,
+        body=EMAIL_TAKEN_BODY,
+        content_type="application/json",
+    )
+    firebase = FakeFirebase()
+    firebase.set_document(
+        "users",
+        "student-9",
+        {"email": "ravi@nxtwave.co.in", "role": "student"},
+    )
+
+    response = _evaluator_signup(fake, firebase)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EMAIL_TAKEN"
 
 
 def test_forward_logout_clears_session_cookies():
@@ -597,7 +721,7 @@ def _authenticate(token, firebase, fake):
             side_effect=lambda firebase: AuthMirrorService(firebase=firebase, client=fake),
         ),
     ):
-        return auth_middleware._authenticate_token(token, MagicMock(), user_service)
+        return auth_middleware._authenticate_token(token, user_service)
 
 
 def test_auth_service_token_builds_current_user_from_internal_api():
@@ -668,7 +792,7 @@ def test_admin_from_the_auth_service_must_finish_the_profile():
     assert (user.user_id, user.role, user.email) == (STAFF_ID, "admin", "sita@example.com")
     assert user.profile_completed is False
     assert "overview" in user.permissions
-    assert firebase.get_document("users", STAFF_ID)["auth_source"] == "auth_service"
+    assert "auth_source" not in firebase.get_document("users", STAFF_ID)
     # The first-login profile stays on the backend routes.
     with pytest.raises(HTTPException) as exc:
         auth_middleware._enforce_profile_ready(user, "/admin/overview")
@@ -730,19 +854,6 @@ def test_migrated_super_admin_keeps_their_firebase_profile():
     assert fake.user_calls == []
 
 
-def test_staff_token_with_a_firebase_accounts_email_is_not_linked():
-    key = _rsa_key()
-    firebase = FakeFirebase()
-    firebase.set_document("users", "fb-admin", {"email": "sita@example.com", "role": "admin"})
-    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: _remote_staff()})
-
-    with pytest.raises(AppError) as exc:
-        _authenticate(_staff_token(key, "admin"), firebase, fake)
-
-    assert (exc.value.status_code, exc.value.code) == (409, "AUTH_SERVICE_NOT_LINKED")
-    assert firebase.get_document("users", STAFF_ID) is None
-
-
 def test_invalid_auth_service_token_is_401():
     key = _rsa_key()
     fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
@@ -759,41 +870,22 @@ def test_unknown_auth_service_user_is_404():
     assert exc.value.status_code == 404
 
 
-def test_firebase_token_still_uses_firebase_even_with_auth_service_on():
-    firebase = MagicMock()
-    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
+def test_firebase_token_is_refused():
     user_service = MagicMock()
-    user_service.get_user.return_value = {"email": "f@b.com", "role": "student", "name": "F"}
     verifier = MagicMock()
     token = jwt.encode(
         {"iss": "https://securetoken.google.com/proj", "sub": "fb-1"},
         "test-key-long-enough-for-hs256-ok",
         algorithm="HS256",
     )
-    with patch.object(auth_middleware, "default_verifier", return_value=verifier):
-        user = auth_middleware._authenticate_token(token, firebase, user_service)
-    assert user.user_id == "fb-1"
-    firebase.verify_auth_token.assert_called_once_with(token, check_revoked=True)
+    with (
+        patch.object(auth_middleware, "default_verifier", return_value=verifier),
+        pytest.raises(HTTPException) as exc,
+    ):
+        auth_middleware._authenticate_token(token, user_service)
+    assert exc.value.status_code == 401
     verifier.verify.assert_not_called()
-
-
-def test_firebase_flow_unchanged_when_switch_off_and_url_empty(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    firebase = MagicMock()
-    firebase.verify_auth_token.return_value = {"uid": "fb-1"}
-    user_service = MagicMock()
-    user_service.get_user.return_value = {"email": "f@b.com", "role": "admin", "name": "F"}
-    user = auth_middleware._authenticate_token("aaa.bbb.ccc", firebase, user_service)
-    assert user.role == "admin"
-
-    app.dependency_overrides[get_app_settings_service] = lambda: AppSettingsService(
-        firebase=FakeFirebase()
-    )
-    client = TestClient(app)
-    assert client.get("/auth-mode").json() == {"use_auth_service": False}
-    logout = client.post("/auth/logout")
-    assert logout.status_code == 200
-    assert logout.json() == {"message": "Logged out successfully"}
+    user_service.get_user.assert_not_called()
 
 
 # ----- mirror ----------------------------------------------------------------
@@ -810,7 +902,7 @@ def test_mirror_writes_backend_fields():
     assert doc["mobile_no"] == "+919876543210"
     assert "mobile_number" not in doc
     assert doc["niat_id"] == "N123"
-    assert doc["auth_source"] == "auth_service"
+    assert "auth_source" not in doc
     assert doc["profile_completed"] is True
     assert doc["created_at"]
 
@@ -831,16 +923,18 @@ def test_older_mirror_docs_still_give_their_mobile():
     assert UserService.to_user_response(STUDENT_ID, old_doc).mobile_no == "+919876543210"
 
 
-def test_mirror_skips_firebase_owned_ids():
+def test_mirror_updates_a_student_doc_made_before_the_auth_service():
     firebase = FakeFirebase()
     mirror = AuthMirrorService(firebase=firebase, client=FakeAuthClient())
-    # Staff are mirrored too now (see test_auth_service_staff.py).
-    assert mirror.save(_remote_user(role="evaluator"))["role"] == "evaluator"
-    firebase.delete_document("users", STUDENT_ID)
+    firebase.set_document(
+        "users", STUDENT_ID, {"email": "old@x.com", "role": "student", "team_name": "Rockets"}
+    )
 
-    firebase.set_document("users", STUDENT_ID, {"email": "fb@x.com", "role": "student"})
     mirror.save(_remote_user())
-    assert firebase.get_document("users", STUDENT_ID)["email"] == "fb@x.com"
+
+    doc = firebase.get_document("users", STUDENT_ID)
+    assert doc["email"] == "asha@example.com"
+    assert doc["team_name"] == "Rockets"  # fields the auth service doesn't have stay
 
 
 def test_stale_mirror_is_refreshed_from_newer_token():
@@ -949,16 +1043,20 @@ def test_migrated_user_keeps_firebase_id_and_profile():
         "team_name": "Rockets",
     }
     firebase.set_document("users", LEGACY_UID, profile)
-    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]})
+    fake = FakeAuthClient(
+        jwks={"keys": [_jwk(key, "k1")]},
+        users={STUDENT_ID: _remote_user(legacy_uid=LEGACY_UID)},
+    )
 
     user = _authenticate(_token(key, legacy_uid=LEGACY_UID), firebase, fake)
 
     assert user.user_id == LEGACY_UID
-    assert user.name == "Asha Rao"
     assert user.batch_id == BATCH_ID
-    assert fake.user_calls == []
-    # The Firebase profile is left exactly as it was; nothing under the new id.
-    assert firebase.get_document("users", LEGACY_UID) == profile
+    # The Firebase-era doc is refreshed from the auth service and keeps its
+    # own fields; nothing is written under the new id.
+    doc = firebase.get_document("users", LEGACY_UID)
+    assert doc["team_name"] == "Rockets"
+    assert doc["auth_synced_at"]
     assert firebase.get_document("users", STUDENT_ID) is None
 
 
@@ -971,7 +1069,7 @@ def test_migrated_user_without_profile_is_mirrored_under_legacy_uid():
 
     assert user.user_id == LEGACY_UID
     assert fake.user_calls == [STUDENT_ID]  # looked up by the auth service id
-    assert firebase.get_document("users", LEGACY_UID)["auth_source"] == "auth_service"
+    assert firebase.get_document("users", LEGACY_UID)["email"] == "asha@example.com"
     assert firebase.get_document("users", STUDENT_ID) is None
 
 
@@ -1040,14 +1138,6 @@ def test_catalog_failure_does_not_fail_the_change():
     assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
 
 
-def test_catalog_is_skipped_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    service = ProductService(firebase=FakeFirebase(), catalog=AuthServiceClient(session=session))
-    service.create_product(ProductCreateRequest(name="Academy", category="NON_NIAT"))
-    session.request.assert_not_called()
-
-
 def _sync_client(fake: FakeAuthClient) -> TestClient:
     firebase = FakeFirebase()
     products = ProductService(firebase=firebase, catalog=fake)
@@ -1080,7 +1170,7 @@ def test_sync_catalog_sends_full_lists():
     assert sent["batches"][0]["name"] == "2026"
 
 
-def test_sync_catalog_errors(monkeypatch):
+def test_sync_catalog_errors():
     fake = FakeAuthClient()
     client = _sync_client(fake)
 
@@ -1088,11 +1178,6 @@ def test_sync_catalog_errors(monkeypatch):
     response = client.post("/admin/auth-service/sync-catalog")
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
-
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    response = client.post("/admin/auth-service/sync-catalog")
-    assert response.status_code == 400
-    assert response.json()["detail"]["code"] == "AUTH_SERVICE_NOT_CONFIGURED"
 
 
 def test_sync_catalog_client_posts_with_secret_and_raises_on_failure():
@@ -1160,16 +1245,6 @@ def test_delete_user_client_errors(reply, status_code, code):
     assert exc.value.code == code
 
 
-def test_delete_user_client_without_url(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    session = MagicMock()
-    with pytest.raises(AuthServiceCallError) as exc:
-        AuthServiceClient(session=session).delete_user(STUDENT_ID)
-    assert exc.value.status_code == 503
-    assert exc.value.code == "AUTH_SERVICE_DISABLED"
-    session.request.assert_not_called()
-
-
 def _student_with_team(firebase, auth_source=None):
     student = {"role": "student", "email": "asha@example.com", "name": "Asha Rao"}
     if auth_source:
@@ -1216,18 +1291,6 @@ def test_deleting_firebase_student_also_deletes_in_auth_service_by_firestore_id(
     UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
 
     assert fake.deleted == [STUDENT_ID]
-    assert firebase.get_document("users", STUDENT_ID) is None
-
-
-def test_deleting_firebase_student_without_url_skips_auth_service(monkeypatch):
-    monkeypatch.setenv("AUTH_SERVICE_URL", "")
-    firebase = FakeFirebase()
-    _student_with_team(firebase)
-    fake = FakeAuthClient()
-
-    UserService(firebase=firebase, auth_service=fake).delete_student_account(STUDENT_ID)
-
-    assert fake.deleted == []
     assert firebase.get_document("users", STUDENT_ID) is None
 
 

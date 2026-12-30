@@ -12,9 +12,6 @@ from app.services.product_service import ProductService
 class FakeFirebase:
     def __init__(self) -> None:
         self.store: dict[tuple[str, str], dict] = {}
-        self.deleted_users: list[str] = []
-        self.created: list[dict] = []
-        self.phone_token_payload = {"uid": "temp-phone-uid", "phone_number": "+919876543210"}
         self._txn_lock = threading.Lock()
 
     # One transaction at a time, which is what Firestore guarantees for the
@@ -73,22 +70,6 @@ class FakeFirebase:
     def query_collection(self, collection, field, operator, value):
         assert operator == "=="
         return [item for item in self.get_collection(collection) if item.get(field) == value]
-
-    def create_user(self, email, password, display_name=""):
-        self.created.append({"email": email, "password": password, "display_name": display_name})
-        return {"user_id": "new-student-uid", "email": email}
-
-    def delete_user(self, user_id):
-        self.deleted_users.append(user_id)
-        return True
-
-    def verify_id_token(self, token, check_revoked=True):
-        if token == "bad-token":
-            raise ValueError("Invalid ID token")
-        return dict(self.phone_token_payload)
-
-    def get_user_by_email(self, email):
-        return None
 
 
 def seed_products(firebase: FakeFirebase) -> dict[str, dict[str, Any]]:

@@ -3,15 +3,11 @@ Authentication middleware for protecting routes
 """
 
 import logging
-import base64
-import json
-import os
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.models.user_model import CurrentUser
-from app.services.firebase import FirebaseService
 from app.services.access_service import AccessService, permissions_for_request
 from app.services.auth_mirror_service import (
     AuthMirrorService,
@@ -23,8 +19,7 @@ from app.services.auth_service_tokens import (
     default_verifier,
     is_auth_service_token,
 )
-from app.services.registration_service import RegistrationService
-from app.services.user_service import UserService
+from app.services.user_service import UserService, resolve_approval_status
 from app.utils.async_io import run_sync
 from app.utils.auth_cookies import (
     AUTH_COOKIE_NAME,
@@ -34,7 +29,7 @@ from app.utils.auth_cookies import (
     csrf_tokens_match,
 )
 from app.exceptions import AppError
-from app.dependencies import get_firebase, get_user_service
+from app.dependencies import get_user_service
 
 
 logger = logging.getLogger(__name__)
@@ -50,25 +45,12 @@ def _normalize_token(token: str) -> str:
     return token
 
 
-def _decode_unverified_payload(token: str) -> dict:
-    try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return {}
-
-        payload = parts[1]
-        padding = "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload + padding))
-    except Exception:
-        return {}
-
-
 def _extract_token(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None,
 ) -> tuple[str | None, bool]:
     """
-    Read the Firebase ID token from the HttpOnly cookie or Authorization header.
+    Read the access token from the HttpOnly cookie or Authorization header.
 
     Returns ``(token, used_cookie)``. Cookie wins when both are present (same as
     before); ``used_cookie`` drives CSRF checks for browser sessions.
@@ -109,68 +91,17 @@ def _enforce_csrf_if_needed(request: Request, used_cookie: bool) -> None:
         )
 
 
-def _authenticate_token(
-    token: str,
-    firebase: FirebaseService | None = None,
-    user_service: UserService | None = None,
-) -> CurrentUser:
-    firebase = firebase or FirebaseService()
+def _authenticate_token(token: str, user_service: UserService | None = None) -> CurrentUser:
+    """
+    RS256 token from challazo-auth-service; the user comes from the Firestore
+    mirror. Firebase tokens are no longer accepted (401).
+    """
     user_service = user_service or UserService()
-
-    if token.count(".") != 2:
+    if token.count(".") != 2 or not is_auth_service_token(token):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid ID token: expected a Firebase ID token JWT",
+            detail="Invalid token: sign in again",
         )
-
-    # Both kinds are accepted whatever the Super Admin switch says.
-    if is_auth_service_token(token):
-        return _authenticate_auth_service_token(token, user_service)
-
-    expected_project_id = os.getenv("FIREBASE_PROJECT_ID")
-    token_payload = _decode_unverified_payload(token)
-    token_audience = token_payload.get("aud")
-
-    if expected_project_id and token_audience and token_audience != expected_project_id:
-        logger.warning(
-            "Firebase token project mismatch. token aud=%s expected=%s",
-            token_audience,
-            expected_project_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid ID token: token belongs to a different Firebase project",
-        )
-
-    try:
-        # Session cookies last one day. Bearer ID tokens still last one hour.
-        decoded_token = firebase.verify_auth_token(token, check_revoked=True)
-    except ValueError as token_error:
-        logger.warning("Invalid ID token: %s", str(token_error))
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid ID token: {str(token_error)}",
-        ) from token_error
-
-    user_id = decoded_token.get("uid") or decoded_token.get("user_id")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token: missing user ID",
-        )
-
-    user_data = user_service.get_user(user_id)
-    if not user_data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found in database",
-        )
-
-    return _current_user(user_id, user_data, user_service)
-
-
-def _authenticate_auth_service_token(token: str, user_service: UserService) -> CurrentUser:
-    """RS256 token from challazo-auth-service. The user comes from the Firestore mirror."""
     try:
         claims = default_verifier().verify(token)
     except AuthServiceTokenError as exc:
@@ -186,7 +117,7 @@ def _authenticate_auth_service_token(token: str, user_service: UserService) -> C
 
 
 def _current_user(user_id: str, user_data: dict, user_service: UserService) -> CurrentUser:
-    approval_status = RegistrationService.resolve_approval_status(user_data)
+    approval_status = resolve_approval_status(user_data)
     access = AccessService(firebase=user_service.firebase)
     role = user_data.get("role", "student")
 
@@ -207,15 +138,13 @@ def _current_user(user_id: str, user_data: dict, user_service: UserService) -> C
 
 
 # Signed-in routes a user may still call while ``profile_completed`` is false.
-# Logout, phone OTP, GET /products, and the campus and batch lists need no
-# login, so they are never blocked.
+# /auth-v2/* (the student profile, logout), GET /products, and the campus and
+# batch lists don't go through this check, so they are never blocked.
 _PROFILE_SETUP_PATHS = (
     "/auth/me",
     "/auth/csrf",
     "/auth/profile/start",
     "/auth/profile/complete",
-    "/auth/student-profile/start",
-    "/auth/student-profile/complete",
 )
 
 
@@ -239,14 +168,14 @@ def _enforce_profile_ready(current_user: CurrentUser, path: str) -> None:
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
-    firebase: FirebaseService = Depends(get_firebase),
     user_service: UserService = Depends(get_user_service),
 ) -> CurrentUser:
     """
     Dependency for getting the current authenticated user.
 
-    Reads the one-day session cookie first, then falls back to the
-    Authorization Bearer header (useful for API clients/Swagger).
+    Reads the ``access_token`` cookie first, then falls back to the
+    Authorization Bearer header (useful for API clients/Swagger). Only
+    challazo-auth-service tokens are accepted.
 
     Token verification and Firestore user lookup run via ``run_sync`` so they
     do not block the asyncio event loop (behaviour unchanged for happy path).
@@ -260,7 +189,7 @@ async def get_current_user(
             )
 
         _enforce_csrf_if_needed(request, used_cookie)
-        current_user = await run_sync(_authenticate_token, token, firebase, user_service)
+        current_user = await run_sync(_authenticate_token, token, user_service)
         request.state.activity_actor = {
             "user_id": current_user.user_id,
             "name": current_user.name,
@@ -292,7 +221,6 @@ async def get_current_user(
 async def get_optional_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
-    firebase: FirebaseService = Depends(get_firebase),
     user_service: UserService = Depends(get_user_service),
 ) -> CurrentUser | None:
     """Signed-in user when a token is present. Anonymous callers stay anonymous."""
@@ -300,7 +228,7 @@ async def get_optional_current_user(
     if not token:
         return None
     try:
-        return await run_sync(_authenticate_token, token, firebase, user_service)
+        return await run_sync(_authenticate_token, token, user_service)
     except (HTTPException, AppError, ValueError):
         return None
 

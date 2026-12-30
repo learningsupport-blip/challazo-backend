@@ -1,8 +1,8 @@
 """
 HTTP client for challazo-auth-service.
 
-Everything is off while ``AUTH_SERVICE_URL`` is empty. The internal API is
-called with the ``X-Internal-Secret`` header.
+``AUTH_SERVICE_URL`` and ``AUTH_SERVICE_INTERNAL_SECRET`` are required (checked
+at startup). The internal API is called with the ``X-Internal-Secret`` header.
 """
 
 from __future__ import annotations
@@ -34,8 +34,9 @@ USER_IMPORT_BATCH_SIZE = 500
 
 CATALOG_KINDS = ("products", "universities", "batches")
 
-# 409s from PATCH /internal/users the user can fix: passed on as 409, not 502.
+# 409s from POST / PATCH /internal/users the user can fix: passed on as 409, not 502.
 TAKEN_MESSAGES = {
+    "EMAIL_TAKEN": "This email is already used by another account",
     "PHONE_TAKEN": "This mobile number is already used by another account",
     "EMPLOYEE_ID_TAKEN": "This employee ID is already used by another account",
 }
@@ -45,8 +46,9 @@ def auth_service_url() -> str:
     return os.getenv("AUTH_SERVICE_URL", "").strip().rstrip("/")
 
 
-def auth_service_enabled() -> bool:
-    return bool(auth_service_url())
+def missing_auth_service_settings() -> list[str]:
+    names = ["AUTH_SERVICE_URL", "AUTH_SERVICE_INTERNAL_SECRET"]
+    return [name for name in names if not os.getenv(name, "").strip()]
 
 
 def auth_service_issuer() -> str:
@@ -72,10 +74,6 @@ class ForwardedResponse:
 class AuthServiceClient:
     def __init__(self, session: Any = None):
         self.session = session or requests
-
-    @property
-    def enabled(self) -> bool:
-        return auth_service_enabled()
 
     def forward(
         self,
@@ -118,9 +116,17 @@ class AuthServiceClient:
 
     def fetch_user(self, user_id: str) -> dict[str, Any] | None:
         """``GET /internal/users/{id}`` (auth service id or legacy_uid). None when unknown."""
+        return self._get_user(f"/internal/users/{user_id}")
+
+    def fetch_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """``GET /internal/users/by-email``. None when unknown."""
+        return self._get_user("/internal/users/by-email", params={"email": email})
+
+    def _get_user(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any] | None:
         try:
             response = self.session.get(
-                f"{auth_service_url()}/internal/users/{user_id}",
+                f"{auth_service_url()}{path}",
+                params=params,
                 headers=self._internal_headers(),
                 timeout=INTERNAL_TIMEOUT,
             )
@@ -141,12 +147,6 @@ class AuthServiceClient:
         A 404 USER_NOT_FOUND means the user is already gone there, which is
         fine. Anything else raises AuthServiceCallError.
         """
-        if not self.enabled:
-            raise AuthServiceCallError(
-                "This user signed up through the auth service, which is not configured",
-                code="AUTH_SERVICE_DISABLED",
-                status_code=503,
-            )
         try:
             response = self.session.request(
                 "DELETE",
@@ -215,19 +215,32 @@ class AuthServiceClient:
         return result if isinstance(result, dict) else {}
 
     # ----- staff and roles -------------------------------------------------
-    # Firestore is written first. Calls that must go through raise
-    # AuthServiceCallError; the push_* / try_* calls only log. Nothing is sent
-    # while AUTH_SERVICE_URL is empty.
+    # Firestore is written first, except on create (it needs the new id).
+    # Calls that must go through raise AuthServiceCallError; the push_* / try_*
+    # calls only log.
 
-    def create_user(self, user: dict[str, Any]) -> None:
-        """``POST /internal/users``. The body may hold a password: never logged."""
-        if self.enabled:
-            self._must("POST", "/internal/users", user)
+    def create_user(self, user: dict[str, Any]) -> str:
+        """
+        ``POST /internal/users``; returns the created user's ``id``.
+        The body may hold a password: never logged.
+        """
+        response = self._must("POST", "/internal/users", user)
+        try:
+            created = response.json()
+        except ValueError:
+            created = None
+        user_id = created.get("id") if isinstance(created, dict) else None
+        if not user_id:
+            raise AuthServiceCallError(
+                "The auth service did not return the new user's id",
+                code="AUTH_SERVICE_SYNC_FAILED",
+                status_code=502,
+            )
+        return str(user_id)
 
     def update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """``PATCH /internal/users/{id}``. A user the auth service doesn't have is skipped."""
-        if self.enabled:
-            self._must("PATCH", f"/internal/users/{user_id}", fields, missing_ok=True)
+        self._must("PATCH", f"/internal/users/{user_id}", fields, missing_ok=True)
 
     def try_update_user(self, user_id: str, fields: dict[str, Any]) -> None:
         """Like update_user, but a failure is only logged."""
@@ -235,16 +248,6 @@ class AuthServiceClient:
             self.update_user(user_id, fields)
         except AuthServiceCallError as exc:
             logger.warning("Auth service update of user %s failed: %s", user_id, exc)
-
-    def set_password(self, user_id: str, password: str) -> None:
-        """``PUT /internal/users/{id}/password``. A user it doesn't have is skipped."""
-        if self.enabled:
-            self._must(
-                "PUT",
-                f"/internal/users/{user_id}/password",
-                {"password": password},
-                missing_ok=True,
-            )
 
     def push_role(self, role_id: str, name: str, permissions: list[str]) -> None:
         """``PUT /internal/roles/{id}``. Never raises."""
@@ -288,14 +291,14 @@ class AuthServiceClient:
         body: dict[str, Any] | None,
         *,
         missing_ok: bool = False,
-    ) -> None:
+    ) -> requests.Response:
         response = self._internal_call(method, path, body)
         if response.status_code < 300:
-            return
+            return response
         remote_code = _error_code(response)
         if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
             logger.info("%s %s: the auth service has no such user", method, path)
-            return
+            return response
         if response.status_code == 409 and remote_code in TAKEN_MESSAGES:
             logger.info("%s %s: the auth service answered 409 %s", method, path, remote_code)
             raise AuthServiceCallError(
@@ -322,8 +325,6 @@ class AuthServiceClient:
         )
 
     def _try(self, method: str, path: str, body: dict[str, Any] | None) -> None:
-        if not self.enabled:
-            return
         try:
             response = self._internal_call(method, path, body)
         except AuthServiceCallError as exc:
@@ -371,13 +372,13 @@ class AuthServiceClient:
 
     def push_catalog_item(self, kind: str, item: dict[str, Any]) -> None:
         """Create or update one product, university or batch. Never raises."""
-        if not self.enabled or not item.get("id"):
+        if not item.get("id"):
             return
         self._send_catalog("PUT", f"/internal/catalog/{kind}/{item['id']}", item)
 
     def remove_catalog_item(self, kind: str, item_id: str) -> None:
         """Delete one product, university or batch. Never raises."""
-        if not self.enabled or not item_id:
+        if not item_id:
             return
         self._send_catalog("DELETE", f"/internal/catalog/{kind}/{item_id}", None)
 

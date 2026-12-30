@@ -10,7 +10,6 @@ from fastapi.responses import Response
 
 from app.exceptions import (
     AppError,
-    BadRequestError,
     InfrastructureError,
     http_exception_from_app_error,
     http_exception_from_value_error,
@@ -30,7 +29,7 @@ from app.models.user_model import (
     UserUpdate,
 )
 from app.services.access_service import AccessService
-from app.services.auth_service_client import AuthServiceCallError, auth_service_enabled
+from app.services.auth_service_client import AuthServiceCallError
 from app.services.product_service import ProductService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
@@ -292,10 +291,9 @@ async def delete_evaluator(
     """
     Super Admin removes an evaluator from Evaluator Management.
 
-    Deletes the Firestore profile and the Firebase Auth login. Assigned
-    submissions are left in place and become unassigned. With the auth
-    service on, the evaluator is deleted there first; if that fails nothing
-    is deleted (502/504).
+    Deletes the login in the auth service, then the Firestore profile. If the
+    auth service refuses, nothing is deleted (502/503/504). Assigned
+    submissions are left in place and become unassigned.
     """
     _ = super_admin
     try:
@@ -314,12 +312,15 @@ async def approve_evaluator(
     """
     Approve a pending evaluator registration.
 
-    Approving an approved evaluator is fine: it sends the approval to the
-    auth service again.
+    The auth service gets the approval first: its login is what lets the
+    evaluator in. If it refuses, nothing changes (502/504). Approving an
+    approved evaluator is fine: it sends the approval again.
     """
     try:
         updated_user = await run_sync(user_service.approve_evaluator, user_id)
         return user_service.to_user_response(user_id, updated_user)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     except AppError:
         raise
     except ValueError as e:
@@ -417,11 +418,9 @@ async def delete_student(
     """
     Super Admin removes a student from Student Management.
 
-    Deletes the Firestore profile and the Firebase Auth login. The student
-    cannot sign in again with that account.
-
-    A student from the auth service is deleted there first. When that fails
-    nothing is deleted: 503 AUTH_SERVICE_DISABLED, 502 AUTH_SERVICE_UNAVAILABLE,
+    Deletes the login in the auth service, then the Firestore profile. The
+    student cannot sign in again with that account. When the auth service
+    refuses, nothing is deleted: 502 AUTH_SERVICE_UNAVAILABLE,
     504 AUTH_SERVICE_TIMEOUT or 502 AUTH_SERVICE_DELETE_FAILED.
     """
     _ = super_admin
@@ -442,16 +441,10 @@ async def sync_auth_service_catalog(
     Send every product, university and batch to the auth service.
 
     Single edits are already sent one by one; use this to fill the auth service
-    the first time or after a failed call. ``400 AUTH_SERVICE_NOT_CONFIGURED``
-    when ``AUTH_SERVICE_URL`` is empty, ``502 AUTH_SERVICE_SYNC_FAILED`` when
-    the auth service refuses or cannot be reached.
+    the first time or after a failed call. ``502 AUTH_SERVICE_SYNC_FAILED``
+    when the auth service refuses or cannot be reached.
     """
     _ = super_admin
-    if not auth_service_enabled():
-        raise BadRequestError(
-            "AUTH_SERVICE_URL is not set on this server",
-            code="AUTH_SERVICE_NOT_CONFIGURED",
-        )
     catalog = {
         "products": await run_sync(products.list_products),
         "universities": await run_sync(universities.list_universities),
@@ -484,15 +477,9 @@ async def sync_auth_service_roles(
     Built-in roles are left out. Role edits are already sent one by one; use
     this the first time or after a failed call. The answer is the auth
     service's: ``total``, ``created``, ``updated``, ``skipped`` and
-    ``problems``. ``400 AUTH_SERVICE_NOT_CONFIGURED`` when ``AUTH_SERVICE_URL``
-    is empty, ``502 AUTH_SERVICE_SYNC_FAILED`` when the call fails.
+    ``problems``. ``502 AUTH_SERVICE_SYNC_FAILED`` when the call fails.
     """
     _ = super_admin
-    if not auth_service_enabled():
-        raise BadRequestError(
-            "AUTH_SERVICE_URL is not set on this server",
-            code="AUTH_SERVICE_NOT_CONFIGURED",
-        )
     roles = await run_sync(access.roles_for_sync)
     try:
         result = await run_sync(access.auth_service.sync_roles, roles)

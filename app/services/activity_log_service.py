@@ -59,11 +59,9 @@ _OUTCOME_LABELS = {
 # Longest path prefix first. Method "*" matches every verb.
 _OPERATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("PATCH", "/auth/me", "Auth", "Updated profile"),
-    ("POST", "/auth/login", "Auth", "Signed in"),
-    ("POST", "/auth/logout", "Auth", "Signed out"),
+    ("POST", "/auth-v2/login", "Auth", "Signed in"),
     ("POST", "/auth/profile/start", "Auth", "Started profile verification"),
     ("POST", "/auth/profile/complete", "Auth", "Completed profile"),
-    ("POST", "/auth/change-password", "Auth", "Changed password"),
     ("DELETE", "/admin/user/", "Students", "Deleted a student"),
     ("DELETE", "/admin/evaluators/", "Evaluators", "Deleted an evaluator"),
     ("POST", "/admin/evaluators/", "Evaluators", "Approved an evaluator"),

@@ -1,5 +1,5 @@
 """
-Firebase service for authentication and Firestore database
+Firebase service for the Firestore database (logins are on challazo-auth-service)
 """
 
 import logging
@@ -7,7 +7,7 @@ import os
 from typing import Any, Optional
 
 import firebase_admin
-from firebase_admin import auth, credentials, firestore
+from firebase_admin import credentials, firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.exceptions import InfrastructureError
@@ -18,12 +18,11 @@ logger = logging.getLogger(__name__)
 
 class FirebaseService:
     """
-    Service for Firebase operations - Authentication and Firestore
+    Service for Firestore operations
     """
 
     _instance = None
     _db = None
-    _auth = None
 
     def __new__(cls):
         """Singleton pattern for Firebase service"""
@@ -81,265 +80,7 @@ class FirebaseService:
                 )
 
             self._db = firestore.client()
-            self._auth = auth
             self._initialized = True
-
-    # ==================== Authentication Methods ====================
-
-    def create_user(self, email: str, password: str, display_name: str = "") -> dict[str, Any]:
-        """
-        Create a new Firebase user
-
-        Args:
-            email: User email
-            password: User password
-            display_name: User display name
-
-        Returns:
-            Dictionary with user_id and additional info
-        """
-        try:
-            user = self._auth.create_user(email=email, password=password, display_name=display_name)
-            logger.info(f"User created successfully: {user.uid}")
-            return {"user_id": user.uid, "email": user.email}
-        except auth.EmailAlreadyExistsError:
-            raise ValueError(f"Email {email} already exists")
-        except Exception as e:
-            logger.error(f"Error creating user: {str(e)}")
-            raise Exception(f"Error creating user: {str(e)}")
-
-    def delete_user(self, user_id: str) -> bool:
-        """
-        Delete a Firebase Auth user.
-
-        Returns True when the user is gone (including already-missing users).
-        """
-        try:
-            self._auth.delete_user(user_id)
-            logger.info(f"User deleted: {user_id}")
-            return True
-        except auth.UserNotFoundError:
-            logger.info("User already absent from Auth: %s", user_id)
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting user {user_id}: {str(e)}")
-            raise Exception(f"Error deleting user: {str(e)}")
-
-    def list_auth_users(self) -> list[dict[str, Any]]:
-        """
-        List all Firebase Authentication users (paginated).
-
-        Returns a list of ``{"uid", "email"}`` dicts. Used by DB reset so Auth
-        orphans (no Firestore profile) are wiped along with non-admin accounts.
-        """
-        try:
-            results: list[dict[str, Any]] = []
-            page = self._auth.list_users()
-            while page:
-                for user in page.users:
-                    results.append(
-                        {
-                            "uid": user.uid,
-                            "email": (user.email or "").lower() or None,
-                        }
-                    )
-                page = page.get_next_page()
-            return results
-        except Exception as e:
-            logger.exception("Firebase Auth list_users failed")
-            raise InfrastructureError("Firebase Auth is temporarily unavailable") from e
-
-    def update_display_name(self, user_id: str, display_name: str) -> bool:
-        """Keep the Firebase Auth display name in step with the Firestore profile."""
-        try:
-            self._auth.update_user(user_id, display_name=display_name)
-            return True
-        except Exception as exc:
-            logger.warning("Could not update display name for %s: %s", user_id, exc)
-            return False
-
-    def update_user_password(self, user_id: str, new_password: str) -> bool:
-        """
-        Update a Firebase user's password.
-
-        Args:
-            user_id: User ID whose password should be changed
-            new_password: The new plaintext password
-
-        Returns:
-            True if successful
-        """
-        try:
-            self._auth.update_user(user_id, password=new_password)
-            try:
-                self._auth.revoke_refresh_tokens(user_id)
-            except Exception:
-                logger.warning(
-                    "Password updated for %s but refresh-token revoke failed",
-                    user_id,
-                )
-            logger.info(f"Password updated for user: {user_id}")
-            return True
-        except auth.UserNotFoundError:
-            raise ValueError("User not found")
-        except ValueError as e:
-            raise ValueError(str(e))
-        except Exception as e:
-            logger.error(f"Error updating password for user {user_id}: {str(e)}")
-            raise Exception(f"Error updating password: {str(e)}")
-
-    def create_session_cookie(self, id_token: str) -> str:
-        """Exchange a fresh ID token for a session cookie that lasts one day."""
-        from datetime import timedelta
-
-        from app.utils.auth_cookies import AUTH_COOKIE_MAX_AGE
-
-        try:
-            cookie = self._auth.create_session_cookie(
-                id_token,
-                expires_in=timedelta(seconds=AUTH_COOKIE_MAX_AGE),
-            )
-        except Exception as e:
-            logger.exception("Could not create a session cookie")
-            raise ValueError("Could not start the session") from e
-        if not cookie:
-            raise ValueError("Could not start the session")
-        return cookie
-
-    def verify_auth_token(self, token: str, check_revoked: bool = True) -> dict[str, Any]:
-        """
-        Accept a one-day session cookie, or a Bearer ID token.
-
-        Swagger still sends the one-hour ID token. The website cookie is the
-        session cookie. An expired session does not fall through to the ID
-        token check.
-        """
-        try:
-            return self._auth.verify_session_cookie(token, check_revoked=check_revoked)
-        except auth.ExpiredSessionCookieError as e:
-            raise ValueError("Session has expired") from e
-        except auth.RevokedSessionCookieError as e:
-            raise ValueError("Session has been revoked") from e
-        except auth.InvalidSessionCookieError:
-            return self.verify_id_token(token, check_revoked=check_revoked)
-
-    def verify_id_token(self, token: str, check_revoked: bool = True) -> dict[str, Any]:
-        """
-        Verify Firebase ID token.
-
-        ``check_revoked=True`` (default, Phase 5a) rejects tokens after password
-        change / admin revoke so stolen cookies stop working sooner.
-        """
-        try:
-            decoded_token = self._auth.verify_id_token(token, check_revoked=check_revoked)
-            return decoded_token
-        except auth.InvalidIdTokenError:
-            raise ValueError("Invalid ID token")
-        except auth.ExpiredIdTokenError:
-            raise ValueError("ID token has expired")
-        except auth.RevokedIdTokenError:
-            raise ValueError("ID token has been revoked")
-        except ValueError as e:
-            raise ValueError(str(e))
-        except Exception as e:
-            logger.error(f"Error verifying token: {str(e)}")
-            raise Exception(f"Error verifying token: {str(e)}")
-
-    def verify_password(self, email: str, password: str) -> bool:
-        """
-        Verify email/password via Identity Toolkit (same path as login).
-
-        Used by change-password when ``current_password`` is supplied or required.
-        """
-        web_api_key = os.getenv("FIREBASE_WEB_API_KEY")
-        if not web_api_key:
-            raise ValueError("Firebase configuration error")
-
-        import requests
-
-        try:
-            response = requests.post(
-                "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
-                json={
-                    "email": email.lower().strip(),
-                    "password": password,
-                    "returnSecureToken": True,
-                },
-                params={"key": web_api_key},
-                timeout=10,
-            )
-        except requests.exceptions.RequestException as e:
-            logger.error("Network error verifying password: %s", str(e))
-            raise Exception("Error verifying password") from e
-
-        return response.status_code == 200
-
-    def get_user(self, user_id: str) -> Any:
-        """
-        Get Auth user by ID.
-
-        Returns ``None`` only when the user does not exist. Other failures raise
-        ``InfrastructureError`` (Phase 6 — do not disguise outages as missing).
-        """
-        try:
-            return self._auth.get_user(user_id)
-        except auth.UserNotFoundError:
-            return None
-        except Exception as e:
-            logger.exception("Firebase Auth get_user failed for %s", user_id)
-            raise InfrastructureError("Firebase Auth is temporarily unavailable") from e
-
-    def get_user_by_email(self, email: str) -> Any:
-        """
-        Get Auth user by email.
-
-        Returns ``None`` only when the user does not exist. Other failures raise
-        ``InfrastructureError``.
-        """
-        try:
-            return self._auth.get_user_by_email(email)
-        except auth.UserNotFoundError:
-            return None
-        except Exception as e:
-            logger.exception("Firebase Auth get_user_by_email failed")
-            raise InfrastructureError("Firebase Auth is temporarily unavailable") from e
-
-    def get_user_by_phone(self, phone_number: str) -> Any:
-        """Return Auth user by E.164 phone, or None if missing."""
-        try:
-            return self._auth.get_user_by_phone_number(phone_number)
-        except auth.UserNotFoundError:
-            return None
-        except Exception as e:
-            logger.exception("Firebase Auth get_user_by_phone_number failed")
-            raise InfrastructureError("Firebase Auth is temporarily unavailable") from e
-
-    def sign_in_get_id_token(self, email: str, password: str) -> str:
-        """Mint a Firebase ID token via Identity Toolkit (same as login)."""
-        web_api_key = os.getenv("FIREBASE_WEB_API_KEY")
-        if not web_api_key:
-            raise ValueError("Firebase configuration error")
-
-        import requests
-
-        try:
-            response = requests.post(
-                "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
-                json={
-                    "email": email.lower().strip(),
-                    "password": password,
-                    "returnSecureToken": True,
-                },
-                params={"key": web_api_key},
-                timeout=10,
-            )
-        except requests.exceptions.RequestException as e:
-            logger.error("Network error signing in: %s", str(e))
-            raise Exception("Error signing in") from e
-
-        if response.status_code != 200:
-            return ""
-        return response.json().get("idToken", "") or ""
 
     # ==================== Firestore Methods ====================
 

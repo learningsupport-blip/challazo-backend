@@ -121,8 +121,9 @@ async def create_staff_user(
     Create an email-and-password login and assign a role.
 
     ``role_id`` of ``admin`` gets the current admin screens. A custom role id
-    gets only that role's permissions. With the auth service on, the account
-    is created there too; if that fails nothing is kept (502/504).
+    gets only that role's permissions. The login is made in the auth service
+    and ``users/{id}`` uses its id. If that fails nothing is kept (409
+    EMAIL_TAKEN or 502/504).
     """
     try:
         created = await run_sync(service.create_staff_user, request, super_admin.user_id)
@@ -160,10 +161,10 @@ async def delete_staff_user(
     service: AccessService = Depends(get_access_service),
 ) -> dict:
     """
-    Remove an Admin or custom-role login from Firestore and Firebase Auth.
+    Remove an Admin or custom-role login: the auth service first, then Firestore.
 
-    A Super Admin account cannot be deleted. With the auth service on, the
-    account is deleted there first; if that fails nothing is deleted (502/504).
+    A Super Admin account cannot be deleted. If the auth service refuses,
+    nothing is deleted (502/504).
     """
     try:
         deleted = await run_sync(service.delete_staff_user, user_id, super_admin.user_id)

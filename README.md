@@ -2,7 +2,7 @@
 
 FastAPI service for the Challazo hackathon platform. Students enroll in a published round, submit a demo, and wait for review. Admins assign approved evaluators. Evaluators score with a rubric and can run Gemini on the demo video and an external analyser on a GitHub URL. A super admin approves evaluations. Students see scores and the round leaderboard only after those results are published.
 
-Data lives in **Cloud Firestore**. Videos live in **Google Cloud Storage**. Login uses **Firebase Authentication**. There is no Realtime Database and no Postgres.
+Data lives in **Cloud Firestore**. Videos live in **Google Cloud Storage**. Login is on **challazo-auth-service**; this backend forwards to it and keeps roles in Firestore. There is no Realtime Database and no Postgres.
 
 System design (layers, collections, job flow) is in [docs/architecture.md](docs/architecture.md). Field-level request and response schemas are the OpenAPI document at `/docs` when the API is running in development.
 
@@ -11,7 +11,7 @@ System design (layers, collections, job flow) is in [docs/architecture.md](docs/
 | Concern | Choice |
 |---|---|
 | API | FastAPI, Python ≥ 3.11, Pydantic v2 |
-| Auth | Firebase Identity Toolkit login, Admin SDK token verification, Firestore roles |
+| Auth | challazo-auth-service login (forwarded at `/auth-v2`), RS256 token check against its JWKS, Firestore roles |
 | Database | Cloud Firestore |
 | Files | GCS bucket `EVALUATION_BUCKET_NAME` |
 | Video AI | Vertex / Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash`) |
@@ -32,7 +32,7 @@ app/
   models/              # request and response schemas
   routes/              # HTTP handlers
   services/            # business logic; FirebaseService is the only Admin SDK client
-  utils/seeder.py      # startup Super Admin
+  utils/seeder.py      # startup roles, products, Profile Password
 docs/architecture.md   # system design
 tests/                 # pytest
 Dockerfile             # Cloud Run, port 8080
@@ -82,19 +82,11 @@ When `ENVIRONMENT` is not `production`, interactive docs are on:
 
 ### Startup seed
 
-`SEED_ON_STARTUP=true` (the local default) creates one Super Admin if that account is missing:
+`SEED_ON_STARTUP=true` (the local default) makes sure the built-in Admin and Student roles, the Profile Password and the default products exist: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL), each only when no product with that name exists.
 
-| Field | Value |
-|---|---|
-| Email | `superadmin@challazo.in` |
-| Role | `super_admin` |
-| Password | `password` on that user in `app/utils/seeder.py` |
+No logins are seeded here. The auth service seeds the Super Admin (`SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` in its own settings), and the Firestore `users` doc is created on that account's first login. Set `SEED_ON_STARTUP=false` in production. A seed failure is logged and does not stop the process.
 
-It also creates the default products when no product with that name exists: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL).
-
-The seed does not create sample students, evaluators, or AI prompts. Admins are created later from Application Access. A previous bootstrap login `admin@nxtwave.co.in` is deleted on startup if it still exists. Set `SEED_ON_STARTUP=false` in production after the Super Admin exists. A seed failure is logged and does not stop the process.
-
-This process writes to the Firebase project in `.env`. A local run against a shared project creates that Super Admin there.
+This process writes to the Firebase project in `.env`.
 
 ## Roles
 
@@ -112,67 +104,43 @@ A pending evaluator can call `GET /auth/me`. Other app routes return `403` until
 
 ## Authentication
 
-`POST /auth/login` calls Firebase Identity Toolkit with `FIREBASE_WEB_API_KEY`. It does not mint tokens with the Admin SDK. A successful login sets an HttpOnly `access_token` cookie. The JSON body includes `csrf_token` for the SPA. Swagger and scripts can send `Authorization: Bearer <id_token>` instead of the cookie.
+challazo-auth-service is the only login. Sign-up, login, refresh, logout, change password and forgot password all go through `/auth-v2/*`, which this backend forwards to the auth service (see **Auth service** below). A successful login sets the HttpOnly `access_token` cookie (the auth service token) and the `csrf_token` cookie; the JSON body has `csrf_token` too. Swagger and scripts can send `Authorization: Bearer <access_token>` instead of the cookie. Firebase tokens are refused (`401`). Firestore is still the database: the user's role, approval and profile live on `users/{id}`.
 
-A token that Firebase accepts but that has no Firestore user document returns `404`.
-
-Mutating requests must send header `X-CSRF-Token` equal to the `csrf_token` cookie when `CSRF_PROTECTION=true`. On a cross-origin frontend, read the token from the login JSON or from `GET /auth/csrf`. The API cookie is not visible to `document.cookie` on the frontend origin. `POST /auth/change-password` also requires the current password when `REQUIRE_CURRENT_PASSWORD_ON_CHANGE=true`.
+Mutating requests must send header `X-CSRF-Token` equal to the `csrf_token` cookie when `CSRF_PROTECTION=true`. On a cross-origin frontend, read the token from the login JSON or from `GET /auth/csrf`. The API cookie is not visible to `document.cookie` on the frontend origin.
 
 Local cookie default is `COOKIE_SAMESITE=lax`. A cross-origin production frontend uses `none` (Secure, HTTPS).
 
 ```bash
-curl -X POST http://localhost:8000/auth/login \
+curl -X POST http://localhost:8000/auth-v2/login \
   -H "Content-Type: application/json" \
   -c cookies.txt \
-  -d '{"email":"superadmin@challazo.in","password":"<password-from-seeder>"}'
+  -d '{"email":"superadmin@challazo.in","password":"<password>"}'
 ```
 
-### Registration
+### Sign-up
 
-Students and evaluators share one verification sequence. Team formation happens later, per hackathon round.
+Students and evaluators sign up on the auth service: `/auth-v2/register/*` for students (then `/auth-v2/student-profile/*` on first login) and `/auth-v2/register/evaluator/complete` for evaluators. A new evaluator is `pending` until an admin approves them. Until a student or a new staff user finishes their profile, every signed-in route here except `/auth/me`, `/auth/csrf` and `/auth/profile/*` answers `403 PROFILE_INCOMPLETE`.
 
-1. `POST /auth/register/start` — `{ "email", "mobile_number" }`, or `{ "role": "evaluator", "email" }`. Evaluator email must be `@nxtwave.co.in`. Returns `session_id`.
-2. `POST /auth/email/send-otp` — `{ "session_id", "email" }`.
-3. `POST /auth/email/verify-otp` — `{ "session_id", "code" }`.
-4. Firebase Phone Auth in the browser, then `POST /auth/verify-phone-token` — `{ "session_id", "firebase_id_token", "mobile_number" }`.
-5. `POST /auth/register/complete` for a student, or `POST /auth/register/evaluator/complete` for an evaluator.
-
-Evaluator accounts start as `pending`. `POST /auth/register/evaluator` returns `410`; use the sequence above.
-
-In development, email OTP is printed in the server log unless `EMAIL_PROVIDER=smtp`. Phone Auth must be enabled in the Firebase console. Use `http://127.0.0.1:5173` for local phone testing; Firebase rejects `localhost` as an authorized domain.
-
-Staff invited by a super admin finish their own profile with `POST /auth/profile/start` and `POST /auth/profile/complete`.
-
-### Student sign-up V2 (short form)
-
-`POST /auth/register/complete` accepts two bodies. Sending `is_nxtwave_student` selects V2. The old body (V1: `university_id`, `batch_id`, `niat_id` or `college_id`, `mobile_number`) still works unchanged and can be removed later.
-
-1. `POST /auth/register/start` with `{ "email" }` only, then the email OTP steps above. The email OTP is always required for V2, even when the Super Admin student email toggle is off (`403 NOT_VERIFIED`), and `register/complete` must use the verified email (`403 EMAIL_MISMATCH`). Changing the email clears the verification. No mobile at sign-up.
-2. `GET /products` (public) fills the product dropdown.
-3. `POST /auth/register/complete` with `first_name`, `last_name`, `email`, `password`, `confirm_password`, `session_id`, `is_nxtwave_student`, and `product_id` when `is_nxtwave_student` is true. A student who answers No is put on the General product. The response has `profile_completed: false`, and the session cookie is set.
-4. Until the profile is done, every signed-in route except `/auth/me`, `/auth/csrf`, and the two student-profile routes answers `403 PROFILE_INCOMPLETE`. Public routes (`/products`, `/universities`, batches, logout, phone OTP) keep working.
-5. `POST /auth/student-profile/start` with `{ "mobile_number" }` (the portal linked mobile number). Then Firebase Phone Auth and `POST /auth/verify-phone-token` with the returned `session_id`. Skip the phone step when `mobile_verification_required` is false.
-6. `POST /auth/student-profile/complete` with `session_id` and `mobile_number`. A NIAT-product student also sends `university_id` (campus), `batch_id`, and `niat_id`. The response is the updated profile with `profile_completed: true`.
-
-Field errors: `PRODUCT_ID_REQUIRED`, `PRODUCT_INACTIVE`, `PRODUCT_NOT_SELECTABLE`, `PRODUCT_NOT_FOUND`, `MOBILE_TAKEN`, `CAMPUS_REQUIRED`, `CAMPUS_NOT_NIAT`, `BATCH_REQUIRED`, `BATCH_UNIVERSITY_MISMATCH`, `NIAT_ID_REQUIRED`, `NIAT_ID_TAKEN`, `NOT_VERIFIED`, `IDENTIFIER_MISMATCH`, `PROFILE_ALREADY_COMPLETE`.
+Staff invited by a super admin finish their own profile here with `POST /auth/profile/start` and `POST /auth/profile/complete` (see **Staff first-login profile** below). In development, the email code is printed in the server log unless `EMAIL_PROVIDER=smtp`.
 
 Existing students are put on a product with `python scripts/migrate_signup_v2.py` (dry run; add `--apply` to write).
 
-### Auth service (dev only for now)
+### Auth service
 
-The separate challazo-auth-service can run next to the login above. Nothing is removed: every `/auth/*` route works as before.
+challazo-auth-service is the only login (see **Authentication** above).
 
-- **Switch.** Super Admin `PUT /super-admin/settings/auth-service` with `{ "use_auth_service": true }`. The frontend reads `GET /auth-mode` on startup (no login) and uses `/auth-v2/*` when it is true, `/auth/*` otherwise. The switch cannot be turned on while `AUTH_SERVICE_URL` is empty (`400 AUTH_SERVICE_NOT_CONFIGURED`), and `GET /auth-mode` reports false whenever the URL is empty.
-- **Forwarding.** `/auth-v2/{path}` is sent to `AUTH_SERVICE_URL/auth/{path}` with the method, query, body, `Authorization` header and `refresh_token` cookie. The answer comes back with its status and body. The auth service's `refresh_token` cookie is re-issued on this domain with `Path=/` (so it still reaches the backend when the frontend calls it through a prefix such as `/api/auth-v2/refresh`), HttpOnly, and the same SameSite/Secure rules as the session cookie. `/auth-v2/logout` clears it under `Path=/` and the old `Path=/auth-v2`. A cookie-only browser gets its `access_token` cookie sent on as `Authorization: Bearer` when it holds an auth service token. Errors: `503 AUTH_SERVICE_DISABLED` (no URL), `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT`. Timeouts: 3 s to connect, 15 s to answer.
-- **Session cookie.** When a forwarded answer contains `access_token` (login, register complete, refresh, profile complete), the usual `access_token` and `csrf_token` cookies are set and `csrf_token` is added to the JSON body, like `POST /auth/login`. `/auth-v2/logout` clears them. The auth service token lasts 15 minutes: on a `401`, call `POST /auth-v2/refresh` and retry.
-- **Tokens.** `get_current_user` accepts both kinds, whatever the switch says. A token whose `iss` is `AUTH_SERVICE_ISSUER` is checked as RS256 against `AUTH_SERVICE_URL/.well-known/jwks.json` (cached; reloaded when the key id is unknown, at most every 30 s), with `exp` and `iss`. `iat`/`exp` get 60 s of leeway, so a small clock difference between the auth service and this server (for example WSL running a few seconds behind Windows) is accepted. Anything else goes to Firebase exactly as before. Students and staff (Super Admin, Admin, custom roles, evaluators) are accepted. A staff user's role, permissions and approval still come from Firestore (`users/{id}` and the `roles` collection), never from the token. A token with a `legacy_uid` claim (a user migrated from Firebase, or staff created here) is that user's Firebase uid: it is used as the user id everywhere (`CurrentUser`, `users/{id}`, the mirror), so the user keeps all their data. A staff token without `legacy_uid` whose email already belongs to a Firebase account's `users` doc gets `409 AUTH_SERVICE_NOT_LINKED` (link the account with the migration first, so it isn't split in two). A pending evaluator is refused by the auth service itself at login (`403 EVALUATOR_PENDING`, passed through), and the evaluator screens still check `approval_status` in Firestore.
-- **Firestore mirror.** An auth service student gets `users/{id}` with the same id: `email`, `name`, `first_name`, `last_name`, `role`, `product_id`, `product_category`, `university_id`, `batch_id`, `niat_id`, `mobile_no` (+91 form; docs mirrored earlier have `mobile_number`, still read as a fallback), `profile_completed`, `approval_status`, plus `auth_source: "auth_service"` and `auth_synced_at`. It is written after login, register complete and profile complete, and on any request where the document is missing or a newer token disagrees with it (read from `GET /internal/users/{id}`). A staff user's doc is written only when it is created, in the shape of a staff user made here (`role`, `custom_role_id` for custom roles, `approval_status` for evaluators, `employee_id`, `mobile_no`, `email_verified`, `phone_verified`, `profile_completed`); after that Firestore owns it, and a token with another role or `profile_completed` does not change it. A document that belongs to a Firebase account is never overwritten.
-- **Staff and roles.** Firestore owns staff data and the `roles` collection; each change is sent to the auth service after Firestore, with the Firestore id (the auth service also finds users by `legacy_uid`). Best effort (logged, the change still succeeds): create, update, rename (`POST /internal/roles/{id}/rename`) and delete a role (`PUT` / `DELETE /internal/roles/{id}`); a staff user's name or role and an Admin's name change (`PATCH /internal/users/{id}` with `first_name` / `last_name`, `role`, `custom_role_id` only for `custom`); approving an evaluator (`approval_status`). Approving an already approved evaluator is allowed and sends it again, for when the first push failed. Must go through, or nothing changes (`502 AUTH_SERVICE_SYNC_FAILED` / `AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT`): creating a staff user (`POST /internal/users` with the password; undone in Firebase if it fails), deleting a staff user or an evaluator (`DELETE` first; `404 USER_NOT_FOUND` = not there, go on), changing a password and the forgot-password reset (`PUT /internal/users/{id}/password` before Firebase; 404 = go on), and the staff first-login profile. On the staff first-login profile, another auth service account with the same mobile or employee ID is a `409 PHONE_TAKEN` / `EMPLOYEE_ID_TAKEN` ("This mobile number is already used by another account"), and nothing is saved. Any other refusal names the reason in the 502 message, e.g. `(422 VALIDATION_ERROR: password: ...)`. New passwords (staff create, change password, forgot-password reset) follow the auth service rule, at least 8 characters with a letter and a number, and are checked first: `400 WEAK_PASSWORD` with the rule, before Firebase or the auth service is touched. Super Admin `POST /admin/auth-service/sync-roles` sends every custom role (built-in ones are left out) to `POST /internal/roles/sync` and returns its answer (`total`, `created`, `updated`, `skipped`, `problems`).
-- **Staff first-login profile.** It stays here, on `/auth/profile/start` and `/auth/profile/complete`, for staff from either system. On complete, the auth service gets `PATCH /internal/users/{id}` with `profile_completed: true`, `employee_id`, `mobile_number` (10 digits), `email_verified` and `phone_verified` before Firestore is updated. Only Admin and custom-role staff do it; Super Admins and evaluators never have `profile_completed: false`.
+- **Forwarding.** `/auth-v2/{path}` is sent to `AUTH_SERVICE_URL/auth/{path}` with the method, query, body, `Authorization` header and `refresh_token` cookie. The answer comes back with its status and body. The auth service's `refresh_token` cookie is re-issued on this domain with `Path=/` (so it still reaches the backend when the frontend calls it through a prefix such as `/api/auth-v2/refresh`), HttpOnly, and the same SameSite/Secure rules as the session cookie. `/auth-v2/logout` clears it under `Path=/` and the old `Path=/auth-v2`. A cookie-only browser gets its `access_token` cookie sent on as `Authorization: Bearer` when it holds an auth service token. Errors: `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT`. Timeouts: 3 s to connect, 15 s to answer.
+- **Session cookie.** When a forwarded answer contains `access_token` (login, register complete, refresh), the `access_token` and `csrf_token` cookies are set and `csrf_token` is added to the JSON body. A login is written to the application log ("Signed in"). `/auth-v2/logout` clears them. The auth service token lasts 15 minutes: on a `401`, call `POST /auth-v2/refresh` and retry.
+- **Tokens.** `get_current_user` accepts only auth service tokens. A token whose `iss` is `AUTH_SERVICE_ISSUER` is checked as RS256 against `AUTH_SERVICE_URL/.well-known/jwks.json` (cached; reloaded when the key id is unknown, at most every 30 s), with `exp` and `iss`. `iat`/`exp` get 60 s of leeway, so a small clock difference between the auth service and this server (for example WSL running a few seconds behind Windows) is accepted. Anything else, a Firebase token included, is `401` (sign in again). Students and staff (Super Admin, Admin, custom roles, evaluators) are accepted. A staff user's role, permissions and approval still come from Firestore (`users/{id}` and the `roles` collection), never from the token. A token with a `legacy_uid` claim (a user migrated from Firebase) is that user's Firebase uid: it is used as the user id everywhere (`CurrentUser`, `users/{id}`, the mirror), so the user keeps all their data. A pending evaluator is refused by the auth service itself at login (`403 EVALUATOR_PENDING`, passed through), and the evaluator screens still check `approval_status` in Firestore.
+- **Firestore mirror.** An auth service student gets `users/{id}` with the same id: `email`, `name`, `first_name`, `last_name`, `role`, `product_id`, `product_category`, `university_id`, `batch_id`, `niat_id`, `mobile_no` (+91 form; docs mirrored earlier have `mobile_number`, still read as a fallback), `profile_completed`, `approval_status`, plus `auth_synced_at`. It is written after login, register complete and student profile complete, and on any request where the document is missing or a newer token disagrees with it (read from `GET /internal/users/{id}`). A staff user's doc is written only when it is created, in the shape of a staff user made here (`role`, `custom_role_id` for custom roles, `approval_status` for evaluators, `employee_id`, `mobile_no`, `email_verified`, `phone_verified`, `profile_completed`); after that Firestore owns it, and a token with another role or `profile_completed` does not change it. A doc made before the auth service (a user migrated from Firebase, found by `legacy_uid`) is treated the same way: a student's is updated, a staff user's keeps its fields. Fields the auth service doesn't have (team, campus names) are left alone. Old docs may still have an `auth_source` field; nothing reads it. Evaluator sign-up (`/auth-v2/register/evaluator/complete`) answers without a token, so the new pending evaluator is mirrored from the answer's `user_id` (read from `GET /internal/users/{id}`, or from the answer itself if that fails) and shows in Pending evaluators. When nothing can be saved the answer is `502 EVALUATOR_NOT_SAVED` ("try again"); a retry that gets `409 EMAIL_TAKEN` is answered as a success when that email belongs to a pending evaluator: in Firestore, or found with `GET /internal/users/by-email` and mirrored then. Any other `409 EMAIL_TAKEN` is passed on.
+- **Staff and roles.** Firestore owns staff data and the `roles` collection; each change is sent to the auth service after Firestore, with the Firestore id (the auth service also finds users by `legacy_uid`). Best effort (logged, the change still succeeds): create, update, rename (`POST /internal/roles/{id}/rename`) and delete a role (`PUT` / `DELETE /internal/roles/{id}`); a staff user's name or role and an Admin's name change (`PATCH /internal/users/{id}` with `first_name` / `last_name`, `role`, `custom_role_id` only for `custom`). Must go through, or nothing changes (`502 AUTH_SERVICE_SYNC_FAILED` / `AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT`): approving an evaluator (`PATCH` with `approval_status` before Firestore; approving an approved evaluator sends it again), creating a staff user (`POST /internal/users` with the password and no `legacy_uid`, before Firestore: `users/{id}` is written under the id it returns; no Firebase login is made. An email already in Firestore is `409 EMAIL_TAKEN` before the call, and the auth service's own `409 EMAIL_TAKEN` is passed on. If the Firestore write fails, the new auth service user is deleted again), deleting a staff user or an evaluator (`DELETE` first; `404 USER_NOT_FOUND` = not there, go on), and the staff first-login profile. On the staff first-login profile, another auth service account with the same mobile or employee ID is a `409 PHONE_TAKEN` / `EMPLOYEE_ID_TAKEN` ("This mobile number is already used by another account"), and nothing is saved. Any other refusal names the reason in the 502 message, e.g. `(422 VALIDATION_ERROR: password: ...)`. A new staff user's password follows the auth service rule, at least 8 characters with a letter and a number, and are checked first: `400 WEAK_PASSWORD` with the rule, before the auth service is touched. Super Admin `POST /admin/auth-service/sync-roles` sends every custom role (built-in ones are left out) to `POST /internal/roles/sync` and returns its answer (`total`, `created`, `updated`, `skipped`, `problems`).
+- **Staff first-login profile.** It stays here, on `/auth/profile/start` and `/auth/profile/complete`, for staff from either system. Email code only: `profile/start` takes `{ "email" }` (the login email), then the email OTP routes, then `profile/complete` with `session_id`, `email`, `employee_id` and `mobile_number`. The mobile is stored as a plain field (`phone_verified: false`); there is no mobile code. On complete, the auth service gets `PATCH /internal/users/{id}` with `profile_completed: true`, `employee_id`, `mobile_number` (10 digits), `email_verified` and `phone_verified: false` before Firestore is updated. Only Admin and custom-role staff do it; Super Admins and evaluators never have `profile_completed: false`.
 - **Catalog.** Products, universities and batches stay managed here. Every create, update and delete is sent to the auth service with `X-Internal-Secret`: `PUT /internal/catalog/{products|universities|batches}/{id}` with the item, `DELETE` for removals. A failed call is logged and the change still succeeds. Super Admin `POST /admin/auth-service/sync-catalog` sends `{ "products", "universities", "batches" }` (full lists) to `POST /internal/catalog/sync`.
-- **Deleting a student.** While `AUTH_SERVICE_URL` is set, `DELETE /admin/user/{id}` first calls `DELETE /internal/users/{id}` on the auth service for every student, with the Firestore id (the `legacy_uid` of a migrated user). `404 USER_NOT_FOUND` there means the student isn't in the auth service, and the delete goes on. A student with `auth_source: "auth_service"` is refused while `AUTH_SERVICE_URL` is empty. If that fails, nothing is deleted here and the route answers `503 AUTH_SERVICE_DISABLED` (no `AUTH_SERVICE_URL`), `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT` or `502 AUTH_SERVICE_DELETE_FAILED` (the auth service answered with an error; its status and code are in the message). Without `AUTH_SERVICE_URL`, Firebase students are deleted as before.
+- **Deleting a student or an evaluator.** `DELETE /admin/user/{id}` and `DELETE /admin/evaluators/{id}` first call `DELETE /internal/users/{id}` on the auth service, with the Firestore id (the `legacy_uid` of a migrated user); there is no Firebase Auth login to remove. `404 USER_NOT_FOUND` there means the user isn't in the auth service, and the delete goes on. If that fails, nothing is deleted here and the route answers `502 AUTH_SERVICE_UNAVAILABLE`, `504 AUTH_SERVICE_TIMEOUT` or `502 AUTH_SERVICE_DELETE_FAILED` (the auth service answered with an error; its status and code are in the message).
 
 ### Moving users to the auth service
+
+A one-time move from the old Firebase logins. It has been run on dev; run it on production before production gets this code.
 
 `scripts/migrate_users_to_auth_service.py` copies every Firebase login to the auth service through `POST /internal/users/import` (`X-Internal-Secret`, at most 500 users per request). It joins the Firebase Auth export and the Firestore `users` collection by uid (`localId` = document id):
 
@@ -195,13 +163,9 @@ python scripts/migrate_users_to_auth_service.py users.json --apply --env-file .e
 
 After the import, the auth service's tokens carry `legacy_uid`, which this backend uses as the user id (see **Tokens** above), so migrated users keep all their data.
 
-### Password reset
+### Passwords
 
-1. `POST /auth/forgot-password/start` — `{ "email" }`. A user who signed up through the auth service (`auth_source: auth_service`) gets 404 `ACCOUNT_NOT_FOUND` here and from `POST /auth/login`, so the frontend uses the auth service login and reset.
-2. Email OTP, then Firebase Phone Auth on the registered mobile.
-3. `POST /auth/forgot-password/reset` — sets the new password and revokes refresh tokens. It does not log the user in.
-
-Errors from verification use `{ "detail": { "code", "message" } }` (`EMAIL_TAKEN`, `INVALID_CODE`, `NOT_VERIFIED`, `RATE_LIMITED`, and others).
+Change password and forgot password are on the auth service: `/auth-v2/change-password` and `/auth-v2/forgot-password/*`. This backend keeps no passwords.
 
 ## How a submission is evaluated
 
@@ -224,21 +188,12 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 |---|---|---|
 | `GET` | `/health` | Process health and IST server time |
 | `GET` | `/` | Welcome payload |
-| `GET` | `/auth/registration-config` | Per-role email and mobile verification flags (student email always true; `student_signup_email_verification_required: true`) |
-| `POST` | `/auth/login` | Session cookie |
+| `GET` | `/auth/registration-config` | Per-role email verification flags (student email always true; `student_signup_email_verification_required: true`) |
 | `GET` | `/auth/csrf` | CSRF token for an existing session |
-| `POST` | `/auth/logout` | Clear the cookie |
-| `POST` | `/auth/register/start` | Begin student or evaluator registration |
-| `POST` | `/auth/email/send-otp` | Send email OTP |
+| `POST` | `/auth/email/send-otp` | Send email OTP (staff profile, account verification) |
 | `POST` | `/auth/email/verify-otp` | Check email OTP |
-| `POST` | `/auth/verify-phone-token` | Check Firebase phone token |
-| `POST` | `/auth/register/complete` | Create the student (V2 short body, or the V1 body) |
-| `POST` | `/auth/register/evaluator/complete` | Create a pending evaluator |
-| `POST` | `/auth/forgot-password/start` | Start password reset |
-| `POST` | `/auth/forgot-password/reset` | Set a new password |
 | `GET` | `/products` | Active products for the sign-up dropdown (never General) |
-| `GET` | `/auth-mode` | `{ "use_auth_service": bool }`: which login the frontend uses |
-| any | `/auth-v2/{path}` | Forwarded to the auth service (see Auth service above) |
+| any | `/auth-v2/{path}` | Forwarded to the auth service: sign-up, login, refresh, logout, passwords (`/auth-v2/profile/*` is refused: `404 NOT_FOUND`) |
 
 ### Signed-in user — `/auth`
 
@@ -246,12 +201,9 @@ Paths below are the live routers. Request bodies and response fields are the Pyd
 |---|---|---|
 | `GET` | `/auth/me` | Current profile, role, approval |
 | `PATCH` | `/auth/me` | Update own profile |
-| `POST` | `/auth/change-password` | Change password (current password required) |
-| `POST` | `/auth/profile/start` | Start staff email/mobile verification |
-| `POST` | `/auth/profile/complete` | Save staff employee id |
-| `POST` | `/auth/student-profile/start` | V2 student first login: start portal linked mobile verification |
-| `POST` | `/auth/student-profile/complete` | V2 student first login: save mobile (and campus, batch, NIAT ID for NIAT) |
-| `POST` | `/auth/verification/start` | Account verification session |
+| `POST` | `/auth/profile/start` | Start staff email code verification |
+| `POST` | `/auth/profile/complete` | Save staff employee id and mobile (not verified) |
+| `POST` | `/auth/verification/start` | Account verification session (email code only) |
 | `POST` | `/auth/verification/complete` | Finish account verification |
 
 ### Hackathons — `/hackathons`
@@ -403,11 +355,11 @@ Direct browser upload needs GCS CORS that includes the frontend origin. The buck
 | `/admin/access/users` | super admin | Staff logins: list, create, patch, delete |
 | `/admin/access/logs` | super admin | Activity log, paginated |
 | `/admin/access/observation` | super admin | Observation summary |
-| `/super-admin/settings` | super admin | App settings, profile password, per-role verification, auth service switch (`/auth-service`), hackathon delete, database reset |
+| `/super-admin/settings` | super admin | App settings, profile password, per-role verification, hackathon delete, database reset |
 | `/admin/auth-service/sync-catalog` | super admin | Send all products, universities and batches to the auth service |
 | `/admin/auth-service/sync-roles` | super admin | Send all custom roles to the auth service |
 
-`POST /super-admin/settings/reset-database` and hackathon delete remove Firestore data for that action. Treat them as production-destructive.
+`POST /super-admin/settings/reset-database` and hackathon delete remove Firestore data for that action. Reset also deletes every login except Super Admin from the auth service (`DELETE /internal/users/{id}` per user; a failure is logged and the reset goes on). Treat them as production-destructive.
 
 ### Internal jobs
 
@@ -433,7 +385,10 @@ Required before startup:
 | `FIREBASE_PROJECT_ID` | Firebase / GCP project |
 | `FIREBASE_PRIVATE_KEY` | Service account private key. Keep `\n` escapes; the app turns them into newlines |
 | `FIREBASE_CLIENT_EMAIL` | Service account email |
-| `FIREBASE_WEB_API_KEY` | Identity Toolkit key used by `POST /auth/login`. Firebase console → Project settings → General → Web API key |
+| `AUTH_SERVICE_URL` | challazo-auth-service base URL (local: `http://localhost:8090`) |
+| `AUTH_SERVICE_INTERNAL_SECRET` | Sent as `X-Internal-Secret`. Same value as the auth service's `INTERNAL_API_SECRET` |
+
+The app does not start while `AUTH_SERVICE_URL` or `AUTH_SERVICE_INTERNAL_SECRET` is empty (`Missing required settings: ...`).
 
 `FIREBASE_PRIVATE_KEY_ID` and `FIREBASE_CLIENT_ID` are optional and match the service account JSON. Firestore does not use a Realtime Database URL.
 
@@ -448,15 +403,13 @@ Required before startup:
 | `ALLOWED_ORIGINS` | localhost and the Vercel app | CORS allow-list, credentials on |
 | `COOKIE_SAMESITE` | `lax` | `none` for cross-origin HTTPS |
 | `CSRF_PROTECTION` | `true` | Require `X-CSRF-Token` on mutations |
-| `SEED_ON_STARTUP` | `true` | Create the Super Admin |
+| `SEED_ON_STARTUP` | `true` | Seed the built-in roles, products and Profile Password |
 | `EVALUATION_JOB_MODE` | `auto` | Cloud Tasks when queue, target, and secret are set; otherwise in-process |
 | `EMAIL_PROVIDER` | console in development | `smtp` (Brevo) or `firestore` |
 | `GITHUB_AI_EVALUATION_URL` | analyser Cloud Run URL | GitHub scoring service |
 | `OTP_PEPPER` | `FIREBASE_PROJECT_ID` | Hash pepper for email OTPs |
 | `OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` | Per inbox |
 | `OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` | Shared campus NAT. `0` disables the IP cap |
-| `AUTH_SERVICE_URL` | empty (off) | challazo-auth-service base URL. Empty turns `/auth-v2`, auth service tokens and catalog sync off |
-| `AUTH_SERVICE_INTERNAL_SECRET` | — | Sent as `X-Internal-Secret`. Same value as the auth service's `INTERNAL_API_SECRET` |
 | `AUTH_SERVICE_ISSUER` | `challazo-auth-service` | Expected `iss` of auth service tokens |
 
 Brevo (production email): `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the SMTP key), and `SMTP_FROM` set to a verified sender. `SMTP_FROM_NAME` defaults to `Challazo`.
@@ -481,9 +434,9 @@ Cloud Build substitutions (override per trigger):
 | `_GITHUB_AI_EVALUATION_URL` | GitHub analyser URL |
 | `_OTP_MAX_SENDS_PER_IP_PER_HOUR` | `2000` |
 | `_OTP_MAX_SENDS_PER_EMAIL_PER_HOUR` | `5` |
-| `_AUTH_SERVICE_URL` | empty, so production stays off. Set it on the dev trigger |
+| `_AUTH_SERVICE_URL` | empty. Required: the build stops at its first step until the trigger sets it |
 
-Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`. When `_AUTH_SERVICE_URL` is set, `INTERNAL_API_SECRET` is also mounted as `AUTH_SERVICE_INTERNAL_SECRET`, so that secret must exist in the project.
+Secret Manager names mounted on the service: `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `INTERNAL_JOB_SECRET`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `INTERNAL_API_SECRET` (mounted as `AUTH_SERVICE_INTERNAL_SECRET`, same value as on the auth service). `FIREBASE_WEB_API_KEY` is no longer used and can be deleted once production runs this code.
 
 The image does not contain `.env`. Production config is Secret Manager plus `--set-env-vars` in `cloudbuild.yaml`.
 
@@ -501,4 +454,4 @@ flake8 app
 mypy app
 ```
 
-Route handlers are `async`. Firestore, GCS, SMTP, and Identity Toolkit run through `app.utils.async_io.run_sync` so they do not block the event loop.
+Route handlers are `async`. Firestore, GCS, SMTP, and auth service calls run through `app.utils.async_io.run_sync` so they do not block the event loop.

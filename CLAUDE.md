@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Challazo Backend is a FastAPI service whose core feature is **AI-assisted video evaluation**: a participant uploads their hackathon submission video, and the backend uses Vertex AI **Gemini** (multimodal) to watch the video and produce a structured evaluation (per-criterion scores, strengths, improvements, and an overall verdict). Videos are stored in Google Cloud Storage and session metadata in Firestore. Firebase provides authentication and the Firestore database.
+Challazo Backend is a FastAPI service whose core feature is **AI-assisted video evaluation**: a participant uploads their hackathon submission video, and the backend uses Vertex AI **Gemini** (multimodal) to watch the video and produce a structured evaluation (per-criterion scores, strengths, improvements, and an overall verdict). Videos are stored in Google Cloud Storage and data in Firestore.
 
-The **login / authentication system is reused verbatim** from the NxtCreate backend: Firebase Auth via the Identity Toolkit REST API for login, `id_token` verification for protected routes, Firestore-backed roles, and a startup seeder.
+Login is on **challazo-auth-service**: `/auth-v2/*` forwards to it, protected routes accept only its RS256 tokens, and roles stay on the Firestore user documents. Firebase is used for Firestore only; there is no Firebase Auth.
 
 ## Commands
 
@@ -49,22 +49,22 @@ Layered, with a strict dependency direction: **routes → services → `Firebase
 
 - **`app/main.py`** — app factory, CORS allow-list, global `AppError` / `ValueError`→400 / `Exception`→500 handlers, and a `lifespan` that builds `AppContainer` and optionally runs `DatabaseSeeder`.
 - **`app/routes/`** — `auth`, `admin`, `hackathon`, `teams`, `submissions`, `theme`, `university`, `product`, `evaluation_requirement`, `evaluation_prompt`, `metric_scoring`, `settings`, `internal_jobs`.
-- **`app/services/`** — business logic. `FirebaseService` is the only thing that touches Firestore/Firebase Auth directly; all other services depend on it.
+- **`app/services/`** — business logic. `FirebaseService` is the only thing that touches Firestore directly; all other services depend on it. It has no Firebase Auth helpers.
 - **`app/models/`** — Pydantic request/response schemas.
 - **`app/middleware/auth_middleware.py`** — FastAPI dependencies, not ASGI middleware.
 - **`app/dependencies.py`** — process-scoped `AppContainer` injected via `Depends`.
 
 ### Firebase access pattern
 
-`FirebaseService` (`app/services/firebase.py`) is a **singleton** (`__new__` + `_initialized` guard) that initializes the Firebase Admin SDK from env vars (credentials assembled from `FIREBASE_*` env vars; `FIREBASE_PRIVATE_KEY` has its `\n` escapes un-escaped at runtime). It exposes generic Firestore helpers (`set/get/update/delete_document`, `get_collection`, `query_collection`, `batch_write`) and Auth helpers. **Never import `firebase_admin` directly in routes/services — go through `FirebaseService`.** Firestore is schemaless; collection names (`users`, `hackathons`, `submissions`, …) are conventions. Full list: [docs/architecture.md](docs/architecture.md).
+`FirebaseService` (`app/services/firebase.py`) is a **singleton** (`__new__` + `_initialized` guard) that initializes the Firebase Admin SDK from env vars (credentials assembled from `FIREBASE_*` env vars; `FIREBASE_PRIVATE_KEY` has its `\n` escapes un-escaped at runtime). It exposes generic Firestore helpers (`set/get/update/delete_document`, `get_collection`, `query_collection`, `batch_write`) (no Auth helpers: logins are on the auth service). **Never import `firebase_admin` directly in routes/services — go through `FirebaseService`.** Firestore is schemaless; collection names (`users`, `hackathons`, `submissions`, …) are conventions. Full list: [docs/architecture.md](docs/architecture.md).
 
 ### Authentication & authorization
 
-- Login (`POST /auth/login`) does **not** use the Admin SDK to mint tokens. It calls the Firebase Identity Toolkit REST API (`signInWithPassword`) with `FIREBASE_WEB_API_KEY`, then sets an HttpOnly `access_token` cookie (Bearer still works for Swagger).
-- Protected routes depend on `get_current_user`, which verifies the cookie/Bearer JWT (shape + project `aud`, then Admin SDK) and loads `users/{uid}` to attach `role`. A token valid in Firebase but with **no Firestore user doc → 404**.
+- Login, sign-up, logout and passwords are on challazo-auth-service: `/auth-v2/*` forwards to it, and a returned `access_token` is set as the HttpOnly `access_token` cookie plus `csrf_token` (Bearer still works for Swagger). There are no `/auth/login`, `/auth/register/*` or password routes here.
+- Protected routes depend on `get_current_user`, which accepts only challazo-auth-service tokens (cookie or Bearer, RS256 against its JWKS; a Firebase token is 401) and loads the Firestore mirror `users/{id}` to attach `role`.
 - Admin-only routes depend on `get_admin_user` (`role == "admin"`). Roles live on the Firestore user document, not Firebase custom claims. Evaluators also need `approval_status == approved`.
-- `profile_completed: false` (Super Admin-created staff, and students from the short V2 sign-up) makes `get_current_user` answer `403 PROFILE_INCOMPLETE` everywhere except the profile routes listed in `_PROFILE_SETUP_PATHS`. Student sign-up V1 vs V2 is decided only by `RegisterCompleteRequest.is_v2`; see "Sign-up V2" in [docs/architecture.md](docs/architecture.md).
-- challazo-auth-service (`/auth-v2/*`, off while `AUTH_SERVICE_URL` is empty) signs in students and staff too. Its tokens are mapped to the Firestore mirror `users/{id}` (`auth_mirror_service.py`; `legacy_uid` is the id when present). **Firestore owns staff data** (role, `custom_role_id`, approval, profile, the `roles` collection): the mirror writes a staff doc only when it creates it, and every change made here is pushed to the auth service through `AuthServiceClient` after Firestore. Pushes are best effort except staff create/delete, evaluator delete, passwords and the staff first-login profile, which must succeed (502/504, nothing changes). See "Auth service" in the README.
+- `profile_completed: false` (Super Admin-created staff, and students from the short V2 sign-up) makes `get_current_user` answer `403 PROFILE_INCOMPLETE` everywhere except the profile routes listed in `_PROFILE_SETUP_PATHS`. Student sign-up and the student profile are on the auth service.
+- challazo-auth-service (`/auth-v2/*`) signs in everyone. Its tokens are mapped to the Firestore mirror `users/{id}` (`auth_mirror_service.py`; `legacy_uid` is the id when present). **Firestore owns staff data** (role, `custom_role_id`, approval, profile, the `roles` collection): the mirror writes a staff doc only when it creates it, and every change made here is pushed to the auth service through `AuthServiceClient` after Firestore (staff create goes first: the Firestore doc uses the auth service id). Pushes are best effort except staff create/delete, evaluator approve/delete, passwords and the staff first-login profile, which must succeed (502/504, nothing changes). See "Auth service" in the README.
 
 ### Video evaluation flow (async, polling-based)
 
@@ -78,12 +78,13 @@ Gemini receives the GCS `gs://` URI (no re-download). GCS layout: `submissions/{
 
 ### Startup seeding
 
-`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures default admin / evaluator / student accounts. Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
+`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures the built-in roles, default products and Profile Password. It seeds no logins: the auth service seeds the Super Admin. Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
 
 ## Configuration
 
 All config is env-driven (`.env` locally, Cloud Run secrets/env in prod — see `.env.example`). Key vars:
-- **Auth/Firestore:** `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_WEB_API_KEY` (required for login).
+- **Firestore:** `FIREBASE_PROJECT_ID`, `FIREBASE_PRIVATE_KEY`, `FIREBASE_CLIENT_EMAIL`.
+- **Auth service (required, checked at startup):** `AUTH_SERVICE_URL`, `AUTH_SERVICE_INTERNAL_SECRET`; `AUTH_SERVICE_ISSUER` (default `challazo-auth-service`). Cloud Build stops when `_AUTH_SERVICE_URL` is empty.
 - **Evaluation:** `GOOGLE_CLOUD_PROJECT` (falls back to `FIREBASE_PROJECT_ID`), `GOOGLE_CLOUD_LOCATION`, `EVALUATION_BUCKET_NAME` (falls back to `VIDEO_BUCKET_NAME`), `GEMINI_MODEL` (default `gemini-3.5-flash`).
 
 ## Deployment

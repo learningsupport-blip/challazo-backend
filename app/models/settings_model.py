@@ -72,24 +72,22 @@ class AppSettingsResponse(BaseModel):
 
 
 class RoleVerificationSettings(BaseModel):
-    """Email and mobile checks for one kind of account."""
+    """Email check for one kind of account (there is no mobile code)."""
 
     email_verification_enabled: bool = True
-    mobile_verification_enabled: bool = True
 
 
 class RegistrationConfigResponse(BaseModel):
     """Which verification each role must pass.
 
-    ``email_verification_enabled`` and ``mobile_verification_enabled`` repeat the
-    student flags so an older register screen still hides the right buttons.
+    ``email_verification_enabled`` repeats the student flag so an older screen
+    still reads it.
     """
 
     student: RoleVerificationSettings
     evaluator: RoleVerificationSettings
     application_access: RoleVerificationSettings
     email_verification_enabled: bool = True
-    mobile_verification_enabled: bool = True
 
 
 class PublicRegistrationConfigResponse(RegistrationConfigResponse):
@@ -230,25 +228,3 @@ class EvaluationRoutingUpdate(BaseModel):
     mode: Optional[Literal["personal", "company", "both"]] = None
     personal_share: int = Field(..., ge=0, le=20)
     company_share: int = Field(..., ge=0, le=20)
-
-
-class AuthServiceSettingUpdate(BaseModel):
-    """Turn the new auth service on or off for the frontend."""
-
-    use_auth_service: bool
-
-
-class AuthServiceSettingResponse(BaseModel):
-    use_auth_service: bool = False
-    auth_service_configured: bool = Field(
-        False,
-        description="False while AUTH_SERVICE_URL is empty. The switch cannot be turned on then.",
-    )
-    updated_at: Optional[str] = None
-    updated_by: Optional[str] = None
-
-
-class AuthModeResponse(BaseModel):
-    """GET /auth-mode: which sign-up and login the frontend should use."""
-
-    use_auth_service: bool = False

@@ -30,6 +30,7 @@ from app.routes import (
     theme,
     university,
 )
+from app.services.auth_service_client import missing_auth_service_settings
 from app.utils.async_io import run_sync
 from app.utils.cors_config import (
     api_docs_enabled,
@@ -64,6 +65,10 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("🚀 FastAPI application starting...")
 
+    missing = missing_auth_service_settings()
+    if missing:
+        raise RuntimeError(f"Missing required settings: {', '.join(missing)}")
+
     # Phase 9: shared Firebase / GCS / service graph (request-immutable singletons).
     from app.dependencies import init_app_container
 
@@ -73,10 +78,7 @@ async def lifespan(app: FastAPI):
     if seed_on_startup_enabled():
         try:
             logger.info("🌱 Initializing database...")
-            seeder = DatabaseSeeder(
-                firebase=container.firebase,
-                user_service=container.user_service,
-            )
+            seeder = DatabaseSeeder(firebase=container.firebase)
             await run_sync(seeder.seed_all)
             logger.info("Database initialization completed")
         except Exception as e:
@@ -129,7 +131,6 @@ async def health_check():
 
 # Include routers
 app.include_router(auth.router)
-app.include_router(auth_v2.mode_router)
 app.include_router(auth_v2.router)
 app.include_router(admin.router)
 app.include_router(access.router)

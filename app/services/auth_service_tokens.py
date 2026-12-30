@@ -17,7 +17,6 @@ import jwt
 
 from app.services.auth_service_client import (
     AuthServiceClient,
-    auth_service_enabled,
     auth_service_issuer,
 )
 
@@ -51,8 +50,6 @@ class AuthServiceTokenVerifier:
         self._lock = threading.Lock()
 
     def verify(self, token: str) -> dict[str, Any]:
-        if not auth_service_enabled():
-            raise AuthServiceTokenError("The auth service is not set up on this server")
         try:
             header = jwt.get_unverified_header(token)
         except jwt.PyJWTError as exc:

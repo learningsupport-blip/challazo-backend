@@ -14,9 +14,8 @@ from typing import Any
 
 from google.cloud import storage
 
-from app.exceptions import BadRequestError
 from app.models.settings_model import RESET_CONFIRM_PHRASE
-from app.services.auth_service_client import auth_service_enabled
+from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.email_service import MAIL_COLLECTION
 from app.services.evaluation_routing import (
     COMPANY_KEY,
@@ -83,13 +82,9 @@ AI_PROMPT_DOCUMENT_IDS: tuple[str, ...] = ("checklist", "analyze_video")
 SETTINGS_COLLECTION = "app_settings"
 SETTINGS_DOC_ID = "security"
 REGISTRATION_DOC_ID = "registration"
-AUTH_SERVICE_DOC_ID = "auth_service"
 _VERIFICATION_ROLE_KEYS = ("student", "evaluator", "application_access")
 _REGISTRATION_ROLES = ("student", "evaluator", "admin", "custom")
-_BOTH_ON = {
-    "email_verification_enabled": True,
-    "mobile_verification_enabled": True,
-}
+_EMAIL_ON = {"email_verification_enabled": True}
 
 
 def role_verification_key(role: str) -> str | None:
@@ -108,28 +103,22 @@ def _channel_pair(raw: Any, fallback: dict[str, bool]) -> dict[str, bool]:
         return dict(fallback)
     return {
         "email_verification_enabled": raw.get("email_verification_enabled", True) is not False,
-        "mobile_verification_enabled": raw.get("mobile_verification_enabled", True) is not False,
     }
 
 
 def normalize_registration_config(doc: dict[str, Any] | None) -> dict[str, Any]:
-    """Role map, with the old two global switches applied when a role is missing.
+    """Role map, with the old global switch applied when a role is missing.
 
     A document saved before per-role checkboxes used ``email_verification_enabled``
-    and ``mobile_verification_enabled`` for students and evaluators together.
-    Those values fill any role block that is not stored yet. A missing document
-    leaves every channel on.
+    for students and evaluators together. That value fills any role block that
+    is not stored yet. A missing document leaves email verification on. A stored
+    ``mobile_verification_enabled`` is ignored: there is no mobile code.
     """
     stored = doc or {}
-    if not stored:
-        fallback = dict(_BOTH_ON)
-    else:
-        fallback = {
-            "email_verification_enabled": stored.get("email_verification_enabled", True)
-            is not False,
-            "mobile_verification_enabled": stored.get("mobile_verification_enabled", True)
-            is not False,
-        }
+    fallback = {
+        "email_verification_enabled": stored.get("email_verification_enabled", True)
+        is not False,
+    }
     student = _channel_pair(stored.get("student"), fallback)
     evaluator = _channel_pair(stored.get("evaluator"), fallback)
     application_access = _channel_pair(stored.get("application_access"), fallback)
@@ -138,33 +127,21 @@ def normalize_registration_config(doc: dict[str, Any] | None) -> dict[str, Any]:
         "evaluator": evaluator,
         "application_access": application_access,
         "email_verification_enabled": student["email_verification_enabled"],
-        "mobile_verification_enabled": student["mobile_verification_enabled"],
     }
 
 
 def channels_for_role(config: dict[str, Any], role: str) -> dict[str, bool]:
-    """Email and mobile flags for this account's role. Unknown roles verify nothing."""
+    """The email flag for this account's role. Unknown roles verify nothing."""
     normalized = normalize_registration_config(config)
     key = role_verification_key(role)
     if key is None:
-        return {
-            "email_verification_enabled": False,
-            "mobile_verification_enabled": False,
-        }
-    block = normalized[key]
-    return {
-        "email_verification_enabled": bool(block["email_verification_enabled"]),
-        "mobile_verification_enabled": bool(block["mobile_verification_enabled"]),
-    }
+        return {"email_verification_enabled": False}
+    return {"email_verification_enabled": bool(normalized[key]["email_verification_enabled"])}
 
 
 def _any_channel_enabled(config: dict[str, Any]) -> bool:
     normalized = normalize_registration_config(config)
-    return any(
-        normalized[key]["email_verification_enabled"]
-        or normalized[key]["mobile_verification_enabled"]
-        for key in _VERIFICATION_ROLE_KEYS
-    )
+    return any(normalized[key]["email_verification_enabled"] for key in _VERIFICATION_ROLE_KEYS)
 
 
 def verification_due_for(user: dict[str, Any], config: dict[str, Any]) -> dict[str, bool]:
@@ -177,12 +154,11 @@ def verification_due_for(user: dict[str, Any], config: dict[str, Any]) -> dict[s
     """
     channels = channels_for_role(config, str(user.get("role") or ""))
     if str(user.get("role") or "") not in _REGISTRATION_ROLES:
-        return {"email": False, "mobile": False}
+        return {"email": False}
     if user.get("verification_required") is not True:
-        return {"email": False, "mobile": False}
+        return {"email": False}
     return {
         "email": channels["email_verification_enabled"] and user.get("email_verified") is False,
-        "mobile": channels["mobile_verification_enabled"] and user.get("phone_verified") is False,
     }
 
 
@@ -193,9 +169,11 @@ class AppSettingsService:
         self,
         firebase: FirebaseService | None = None,
         storage_client: storage.Client | None = None,
+        auth_service: AuthServiceClient | None = None,
     ):
         self.firebase = firebase or FirebaseService()
         self.storage_client = storage_client
+        self.auth_service = auth_service or AuthServiceClient()
 
     def get_settings_public(self) -> dict[str, Any]:
         """Flags for the Application Settings UI (never returns the password)."""
@@ -204,7 +182,7 @@ class AppSettingsService:
         bucket = resolve_evaluation_bucket_name()
         wipeable = list(WIPEABLE_COLLECTIONS) + [
             "users (except super admin)",
-            "firebase_auth (except super admin)",
+            "auth service logins (except super admin)",
         ]
         if bucket:
             wipeable.append(f"gcs objects in gs://{bucket}")
@@ -363,42 +341,8 @@ class AppSettingsService:
             "workers": workers,
         }
 
-    def get_auth_service_setting(self) -> dict[str, Any]:
-        """Super Admin switch for the new auth service. Off when the document is missing."""
-        doc = self.firebase.get_document(SETTINGS_COLLECTION, AUTH_SERVICE_DOC_ID) or {}
-        return {
-            "use_auth_service": doc.get("use_auth_service") is True,
-            "auth_service_configured": auth_service_enabled(),
-            "updated_at": doc.get("updated_at"),
-            "updated_by": doc.get("updated_by"),
-        }
-
-    def set_auth_service_setting(self, use_auth_service: bool, updated_by: str) -> dict[str, Any]:
-        if use_auth_service and not auth_service_enabled():
-            raise BadRequestError(
-                "AUTH_SERVICE_URL is not set on this server",
-                code="AUTH_SERVICE_NOT_CONFIGURED",
-            )
-        now = now_ist_iso()
-        existing = self.firebase.get_document(SETTINGS_COLLECTION, AUTH_SERVICE_DOC_ID) or {}
-        self.firebase.set_document(
-            SETTINGS_COLLECTION,
-            AUTH_SERVICE_DOC_ID,
-            {
-                "use_auth_service": use_auth_service,
-                "created_at": existing.get("created_at") or now,
-                "updated_at": now,
-                "updated_by": updated_by,
-            },
-        )
-        return self.get_auth_service_setting()
-
-    def use_auth_service(self) -> bool:
-        """What the frontend should use. Stays off while AUTH_SERVICE_URL is empty."""
-        return auth_service_enabled() and self.get_auth_service_setting()["use_auth_service"]
-
     def get_registration_config(self) -> dict[str, Any]:
-        """Per-role email and mobile flags. A missing document leaves every channel on."""
+        """Per-role email flags. A missing document leaves email verification on."""
         doc = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
         return normalize_registration_config(doc)
 
@@ -423,16 +367,16 @@ class AppSettingsService:
         application_access: dict[str, bool],
         updated_by: str,
     ) -> dict[str, Any]:
-        """Save one email and mobile checkbox pair per role.
+        """Save one email checkbox per role.
 
-        Does not itself ask anyone to verify. The two top-level flags are the
-        student pair, kept so an older client reading the document still works.
+        Does not itself ask anyone to verify. The top-level flag is the student
+        one, kept so an older client reading the document still works.
         """
         now = now_ist_iso()
         existing = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
-        student_pair = _channel_pair(student, _BOTH_ON)
-        evaluator_pair = _channel_pair(evaluator, _BOTH_ON)
-        access_pair = _channel_pair(application_access, _BOTH_ON)
+        student_pair = _channel_pair(student, _EMAIL_ON)
+        evaluator_pair = _channel_pair(evaluator, _EMAIL_ON)
+        access_pair = _channel_pair(application_access, _EMAIL_ON)
         self.firebase.set_document(
             SETTINGS_COLLECTION,
             REGISTRATION_DOC_ID,
@@ -441,7 +385,6 @@ class AppSettingsService:
                 "evaluator": evaluator_pair,
                 "application_access": access_pair,
                 "email_verification_enabled": student_pair["email_verification_enabled"],
-                "mobile_verification_enabled": student_pair["mobile_verification_enabled"],
                 "created_at": existing.get("created_at") or now,
                 "updated_at": now,
                 "updated_by": updated_by,
@@ -470,7 +413,7 @@ class AppSettingsService:
             raise ValueError("batch_size must be between 1 and 500")
         config = self.get_registration_config()
         if not _any_channel_enabled(config):
-            raise ValueError("Turn email or mobile verification on before sending it to users")
+            raise ValueError("Turn email verification on before sending it to users")
         waiting, released = self._verification_queues(config)
         batch = waiting[:batch_size]
         now = now_ist_iso()
@@ -514,9 +457,9 @@ class AppSettingsService:
         if str(user.get("role") or "") not in _REGISTRATION_ROLES:
             return False
         channels = channels_for_role(config, str(user.get("role") or ""))
-        email_gap = channels["email_verification_enabled"] and user.get("email_verified") is False
-        phone_gap = channels["mobile_verification_enabled"] and user.get("phone_verified") is False
-        return email_gap or phone_gap
+        return bool(
+            channels["email_verification_enabled"] and user.get("email_verified") is False
+        )
 
     def ensure_default_profile_password(self) -> None:
         """Idempotently seed Profile Password to ``12345678`` when missing."""
@@ -591,8 +534,8 @@ class AppSettingsService:
 
         Preserves:
         - ``app_settings/security`` (Profile Password)
-        - Firestore ``users`` with ``role == super_admin``
-        - Matching Firebase Auth accounts
+        - Firestore ``users`` with ``role == super_admin``, and their auth
+          service logins
         - Built-in Admin and Student role documents (rewritten after the wipe)
         - The GCS bucket itself (only objects are deleted)
         """
@@ -613,42 +556,30 @@ class AppSettingsService:
 
         # Keep only Super Admin. Admin, custom, evaluator, and student accounts go.
         users = self.firebase.get_collection("users")
-        preserve_auth_uids = {
+        preserved_ids = {
             u["id"] for u in users if u.get("id") and u.get("role") == "super_admin"
         }
         if preserve_user_id:
             caller = next((u for u in users if u.get("id") == preserve_user_id), None)
             if caller and caller.get("role") == "super_admin":
-                preserve_auth_uids.add(preserve_user_id)
+                preserved_ids.add(preserve_user_id)
 
         non_admin_ids = [
-            u["id"] for u in users if u.get("id") and u["id"] not in preserve_auth_uids
+            u["id"] for u in users if u.get("id") and u["id"] not in preserved_ids
         ]
         deleted_counts["users_non_admin"] = self.firebase.delete_documents("users", non_admin_ids)
 
-        # Wipe Firebase Auth for everyone except preserved admins — including
-        # Auth-only orphans left from earlier resets (no Firestore doc).
+        # Their logins go from the auth service too (by the Firestore id; the
+        # auth service also finds a migrated user by legacy_uid). A failure is
+        # logged and the reset goes on.
         auth_deleted = 0
-        try:
-            auth_users = self.firebase.list_auth_users()
-        except Exception as exc:
-            logger.warning("Could not list Firebase Auth users during reset: %s", exc)
-            auth_users = [{"uid": uid} for uid in non_admin_ids]
-
-        for auth_user in auth_users:
-            uid = auth_user.get("uid")
-            if not uid or uid in preserve_auth_uids:
-                continue
+        for uid in non_admin_ids:
             try:
-                if self.firebase.delete_user(uid):
-                    auth_deleted += 1
-            except Exception as exc:
-                logger.warning(
-                    "Failed to delete Firebase Auth user %s during reset: %s",
-                    uid,
-                    exc,
-                )
-        deleted_counts["firebase_auth_non_admin"] = auth_deleted
+                self.auth_service.delete_user(uid)
+                auth_deleted += 1
+            except AuthServiceCallError as exc:
+                logger.warning("Failed to delete auth service user %s during reset: %s", uid, exc)
+        deleted_counts["auth_service_non_admin"] = auth_deleted
 
         # Wipe submission videos + hackathon banners from the evaluation bucket.
         bucket_name = resolve_evaluation_bucket_name()
@@ -673,7 +604,7 @@ class AppSettingsService:
         preserved = [
             "app_settings/security",
             "users (role=super_admin)",
-            "firebase_auth (super_admin)",
+            "auth service logins (super_admin)",
             "roles (built-in Admin and Student)",
         ]
         if bucket_name:

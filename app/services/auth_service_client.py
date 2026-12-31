@@ -261,6 +261,10 @@ class AuthServiceClient:
         """``DELETE /internal/roles/{id}``. Never raises; a 404 is fine."""
         self._try("DELETE", f"/internal/roles/{role_id}", None)
 
+    def push_registration_settings(self, settings: dict[str, dict[str, bool]]) -> None:
+        """``PUT /internal/settings/registration``. Raises AuthServiceCallError on failure."""
+        self._must("PUT", "/internal/settings/registration", settings)
+
     def sync_roles(self, roles: list[dict[str, Any]]) -> dict[str, Any]:
         """``POST /internal/roles/sync``. Raises InfrastructureError when the call fails."""
         try:

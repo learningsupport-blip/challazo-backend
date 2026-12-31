@@ -106,6 +106,11 @@ def _channel_pair(raw: Any, fallback: dict[str, bool]) -> dict[str, bool]:
     }
 
 
+def _auth_service_pair(pair: dict[str, bool]) -> dict[str, bool]:
+    # The auth service turns a missing flag on. There is no mobile code.
+    return {**pair, "mobile_verification_enabled": False}
+
+
 def normalize_registration_config(doc: dict[str, Any] | None) -> dict[str, Any]:
     """Role map, with the old global switch applied when a role is missing.
 
@@ -369,14 +374,23 @@ class AppSettingsService:
     ) -> dict[str, Any]:
         """Save one email checkbox per role.
 
-        Does not itself ask anyone to verify. The top-level flag is the student
-        one, kept so an older client reading the document still works.
+        The auth service gets the switches first (its sign-up asks for the
+        code); if that fails nothing is saved here. Does not itself ask anyone
+        to verify. The top-level flag is the student one, kept so an older
+        client reading the document still works.
         """
-        now = now_ist_iso()
-        existing = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
         student_pair = _channel_pair(student, _EMAIL_ON)
         evaluator_pair = _channel_pair(evaluator, _EMAIL_ON)
         access_pair = _channel_pair(application_access, _EMAIL_ON)
+        self.auth_service.push_registration_settings(
+            {
+                "student": _auth_service_pair(student_pair),
+                "evaluator": _auth_service_pair(evaluator_pair),
+                "application_access": _auth_service_pair(access_pair),
+            }
+        )
+        now = now_ist_iso()
+        existing = self.firebase.get_document(SETTINGS_COLLECTION, REGISTRATION_DOC_ID) or {}
         self.firebase.set_document(
             SETTINGS_COLLECTION,
             REGISTRATION_DOC_ID,

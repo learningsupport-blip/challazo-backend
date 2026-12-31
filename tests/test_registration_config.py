@@ -1,7 +1,19 @@
 """Application config: OTP toggles and batched login verification."""
 
+import json
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+from fastapi.testclient import TestClient
+
+from app.dependencies import get_app_settings_service
 from app.exceptions import BadRequestError, ForbiddenError
+from app.main import app
+from app.middleware.auth_middleware import get_super_admin_user
+from app.models.user_model import CurrentUser
 from app.services.app_settings_service import AppSettingsService, verification_due_for
+from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
 from app.services.email_service import RecordingEmailService
 from app.services.user_service import UserService
 from app.services.verification_service import VerificationService
@@ -314,3 +326,110 @@ def test_nothing_left_is_already_verified():
         assert exc.code == "ALREADY_VERIFIED"
     else:
         raise AssertionError("expected ALREADY_VERIFIED")
+
+
+# ----- switches sent to the auth service -------------------------------------
+
+SWITCHES = {
+    "student": {"email_verification_enabled": False},
+    "evaluator": {"email_verification_enabled": True},
+    "application_access": {"email_verification_enabled": False},
+}
+
+
+def _save(service):
+    return service.set_registration_config(**SWITCHES, updated_by="super-1")
+
+
+def test_push_registration_settings_puts_with_secret(monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "http://auth.test")
+    monkeypatch.setenv("AUTH_SERVICE_INTERNAL_SECRET", "test-secret")
+    session = MagicMock()
+    session.request.return_value = MagicMock(status_code=200)
+    body = {"student": {"email_verification_enabled": False, "mobile_verification_enabled": False}}
+
+    AuthServiceClient(session=session).push_registration_settings(body)
+
+    call = session.request.call_args
+    assert call.args == ("PUT", "http://auth.test/internal/settings/registration")
+    assert json.loads(call.kwargs["data"]) == body
+    assert call.kwargs["headers"]["X-Internal-Secret"] == "test-secret"
+
+
+def test_switches_go_to_the_auth_service_before_firestore():
+    firebase = FakeFirebase()
+    saved_when_pushed = []
+
+    def push(settings):
+        saved_when_pushed.append(firebase.get_document("app_settings", "registration"))
+
+    auth_service = MagicMock()
+    auth_service.push_registration_settings.side_effect = push
+    service = AppSettingsService(firebase=firebase, auth_service=auth_service)
+
+    status = _save(service)
+
+    assert saved_when_pushed == [None]
+
+    auth_service.push_registration_settings.assert_called_once_with(
+        {
+            "student": {"email_verification_enabled": False, "mobile_verification_enabled": False},
+            "evaluator": {"email_verification_enabled": True, "mobile_verification_enabled": False},
+            "application_access": {
+                "email_verification_enabled": False,
+                "mobile_verification_enabled": False,
+            },
+        }
+    )
+    assert status["student"] == {"email_verification_enabled": False}
+    assert status["evaluator"] == {"email_verification_enabled": True}
+    assert firebase.get_document("app_settings", "registration")["updated_by"] == "super-1"
+
+
+def test_nothing_is_saved_when_the_auth_service_fails():
+    firebase = FakeFirebase()
+    before = {"email_verification_enabled": True, "updated_by": "old"}
+    firebase.set_document("app_settings", "registration", before)
+    client = AuthServiceClient(session=MagicMock(**{"request.side_effect": requests.Timeout()}))
+    service = AppSettingsService(firebase=firebase, auth_service=client)
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        _save(service)
+
+    assert exc.value.status_code == 504
+    assert exc.value.code == "AUTH_SERVICE_TIMEOUT"
+    assert firebase.get_document("app_settings", "registration") == before
+
+
+@pytest.mark.parametrize(
+    "error, status_code, code",
+    [
+        (requests.ConnectionError(), 502, "AUTH_SERVICE_UNAVAILABLE"),
+        (requests.Timeout(), 504, "AUTH_SERVICE_TIMEOUT"),
+        (None, 502, "AUTH_SERVICE_SYNC_FAILED"),
+    ],
+)
+def test_save_route_answers_502_or_504_when_the_auth_service_fails(
+    monkeypatch, error, status_code, code
+):
+    monkeypatch.setenv("AUTH_SERVICE_URL", "http://auth.test")
+    session = MagicMock()
+    if error:
+        session.request.side_effect = error
+    else:
+        session.request.return_value = MagicMock(status_code=400)
+        session.request.return_value.json.return_value = {"detail": {"code": "BAD_REQUEST"}}
+    firebase = FakeFirebase()
+    service = AppSettingsService(firebase=firebase, auth_service=AuthServiceClient(session=session))
+    app.dependency_overrides[get_super_admin_user] = lambda: CurrentUser(
+        user_id="super-1", email="s@x.com", name="Super", role="super_admin"
+    )
+    app.dependency_overrides[get_app_settings_service] = lambda: service
+    try:
+        response = TestClient(app).put("/super-admin/settings/registration", json=SWITCHES)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == status_code
+    assert response.json()["detail"]["code"] == code
+    assert firebase.get_document("app_settings", "registration") is None

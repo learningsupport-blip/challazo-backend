@@ -24,7 +24,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_app_settings_service, get_hackathon_service
-from app.exceptions import AppError
+from app.exceptions import AppError, http_exception_from_app_error
 from app.middleware.auth_middleware import get_super_admin_user
 from app.models.settings_model import (
     AppSettingsResponse,
@@ -43,6 +43,7 @@ from app.models.settings_model import (
 )
 from app.models.user_model import CurrentUser
 from app.services.app_settings_service import AppSettingsService
+from app.services.auth_service_client import AuthServiceCallError
 from app.services.hackathon_service import HackathonService
 from app.utils.async_io import run_sync
 
@@ -206,7 +207,10 @@ async def update_registration_config(
     """
     Save email verification for students, evaluators, and Application Access.
 
-    Saving does not open the login popup. Call release for that.
+    The switches go to the auth service first; if that fails nothing is saved
+    (502 AUTH_SERVICE_SYNC_FAILED / AUTH_SERVICE_UNAVAILABLE, 504
+    AUTH_SERVICE_TIMEOUT). Saving does not open the login popup. Call release
+    for that.
     """
     try:
         saved = await run_sync(
@@ -216,6 +220,8 @@ async def update_registration_config(
             application_access=request.application_access.model_dump(),
             updated_by=super_admin.user_id,
         )
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
     except AppError:
         raise
     except Exception as exc:

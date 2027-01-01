@@ -111,6 +111,9 @@ def main(argv: list[str] | None = None, firebase: Any = None, client: Any = None
     try:
         result = client.import_profile_password(stored)
     except AuthServiceCallError as exc:
+        if exc.code == "PROFILE_PASSWORD_ALREADY_SET":
+            print("The auth service already has a changed Profile Password, nothing copied.")
+            return 0
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     shown = {key: value for key, value in result.items() if key not in _SECRET_KEYS}

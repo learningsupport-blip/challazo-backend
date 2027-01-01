@@ -188,7 +188,9 @@ The Super Admin Profile Password (asked for by Reset Database and Delete hackath
 
 - `GET /super-admin/settings` reads `GET /internal/settings/profile-password` (`configured`, `is_default`). `default_profile_password_hint` is `12345678` only while `is_default` is true. If the auth service can't be reached the page still loads, with no hint.
 - Reset Database and Delete hackathon check the password with `POST /internal/settings/profile-password/verify` (`{ "password" }`, answers `{ "valid" }`). It fails closed: if the auth service is down or answers an error, nothing is deleted and the route answers `502 AUTH_SERVICE_UNAVAILABLE` / `AUTH_SERVICE_SYNC_FAILED` or `504 AUTH_SERVICE_TIMEOUT` ("The Profile Password could not be checked, so nothing was changed"). A wrong password is still `400 "Profile password is incorrect"`. Too many wrong tries is `429 PROFILE_PASSWORD_LOCKED` with the auth service's message.
-- `POST /super-admin/settings/change-profile-password` sends `PUT /internal/settings/profile-password` with `current_password`, `new_password` and `changed_by` (the Super Admin's id). A wrong current password (`PROFILE_PASSWORD_INCORRECT`, 401 or 403) is still `400 "Current profile password is incorrect"`; another `400` is passed on with its message; a lock is `429 PROFILE_PASSWORD_LOCKED`.
+- `POST /super-admin/settings/change-profile-password` sends `PUT /internal/settings/profile-password` with `current_password`, `new_password` and `changed_by` (the Super Admin's id). A wrong current password (`PROFILE_PASSWORD_INCORRECT`) is still `400 "Current profile password is incorrect"`; a new password under 6 characters or over 72 bytes (`PROFILE_PASSWORD_INVALID`) or any other `400` is passed on as a `400` with the auth service's message; a lock is `429 PROFILE_PASSWORD_LOCKED`.
+
+The auth service's errors are read from `detail.code` (`{"detail": {"code", "message"}}`), like its other errors.
 
 Nothing about it is written to Firestore any more, and the startup seeder no longer creates it. The old `app_settings/security` doc is left in place.
 
@@ -204,7 +206,7 @@ python -m app.utils.copy_profile_password --env-file .env.development.local
 python -m app.utils.copy_profile_password --apply --env-file .env.development.local
 ```
 
-If Firestore still has the default password, there is nothing to copy and nothing is sent. `--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET`.
+If Firestore still has the default password, there is nothing to copy and nothing is sent. If the auth service answers `409 PROFILE_PASSWORD_ALREADY_SET` (it was already changed there), the script prints "The auth service already has a changed Profile Password, nothing copied." and exits normally. `--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET`.
 
 ## How a submission is evaluated
 

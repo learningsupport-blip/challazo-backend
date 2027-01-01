@@ -326,8 +326,16 @@ class AuthServiceClient:
         self._profile_password_call("PUT", PROFILE_PASSWORD_PATH, body)
 
     def import_profile_password(self, stored: dict[str, Any]) -> dict[str, Any]:
-        """``POST .../import``: the salt, hash and iterations kept in Firestore before."""
-        return self._must_json("POST", f"{PROFILE_PASSWORD_PATH}/import", stored)
+        """
+        ``POST .../import``: the salt, hash and iterations kept in Firestore before.
+        409 ``PROFILE_PASSWORD_ALREADY_SET`` when it was already changed there.
+        """
+        response = self._profile_password_call("POST", f"{PROFILE_PASSWORD_PATH}/import", stored)
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        return result if isinstance(result, dict) else {}
 
     def _profile_password_call(
         self, method: str, path: str, body: dict[str, Any]
@@ -337,13 +345,19 @@ class AuthServiceClient:
         if response.status_code < 300:
             return response
         code = _error_code(response)
-        if response.status_code == 429:
+        if code == "PROFILE_PASSWORD_LOCKED" or response.status_code == 429:
             raise AuthServiceCallError(
                 _error_message(response) or PROFILE_PASSWORD_LOCKED_MESSAGE,
                 code="PROFILE_PASSWORD_LOCKED",
                 status_code=429,
             )
-        if code == "PROFILE_PASSWORD_INCORRECT" or response.status_code in (401, 403):
+        if code == "PROFILE_PASSWORD_ALREADY_SET":
+            raise AuthServiceCallError(
+                _error_message(response) or "The auth service already has a Profile Password",
+                code=code,
+                status_code=409,
+            )
+        if code == "PROFILE_PASSWORD_INCORRECT":
             raise AuthServiceCallError(
                 "Profile password is incorrect",
                 code="PROFILE_PASSWORD_INCORRECT",

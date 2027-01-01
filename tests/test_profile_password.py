@@ -115,7 +115,7 @@ def test_verify_ok():
 
 @pytest.mark.parametrize(
     "reply",
-    [_reply(200, {"valid": False}), _refused(400, "PROFILE_PASSWORD_INCORRECT"), _reply(401)],
+    [_reply(200, {"valid": False}), _refused(400, "PROFILE_PASSWORD_INCORRECT")],
 )
 def test_verify_wrong(reply):
     assert _service(_session(reply)).verify_profile_password("wrong-pass") is False
@@ -128,6 +128,8 @@ def test_verify_wrong(reply):
         (requests.Timeout(), 504, "AUTH_SERVICE_TIMEOUT"),
         (_reply(500), 502, "AUTH_SERVICE_SYNC_FAILED"),
         (_reply(200), 502, "AUTH_SERVICE_SYNC_FAILED"),
+        # A refused X-Internal-Secret is not a wrong password.
+        (_refused(401, "INVALID_INTERNAL_SECRET"), 502, "AUTH_SERVICE_SYNC_FAILED"),
     ],
 )
 def test_verify_fails_closed_when_the_auth_service_cannot_check(reply, status_code, code):
@@ -236,6 +238,49 @@ def test_change_wrong_current_password_keeps_the_old_message():
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Current profile password is incorrect"
+
+
+@pytest.mark.parametrize("status_code", [429, 423])
+def test_locked_is_read_from_detail_code(status_code):
+    locked = _refused(status_code, "PROFILE_PASSWORD_LOCKED", "Locked for 15 minutes.")
+
+    with pytest.raises(AuthServiceCallError) as exc:
+        _service(_session(locked)).verify_profile_password("s3cret-pass")
+
+    assert (exc.value.status_code, exc.value.code, exc.value.detail) == (
+        429,
+        "PROFILE_PASSWORD_LOCKED",
+        "Locked for 15 minutes.",
+    )
+
+
+def test_incorrect_is_read_from_detail_code():
+    session = _session(_refused(400, "PROFILE_PASSWORD_INCORRECT", "Wrong answer"))
+
+    assert _service(session).verify_profile_password("wrong-pass") is False
+
+
+def test_change_with_an_invalid_new_password_shows_the_auth_service_message():
+    message = "Profile Password must be 6 to 72 bytes"
+    session = _session(_refused(400, "PROFILE_PASSWORD_INVALID", message))
+
+    response = _client(_service(session)).post(
+        "/super-admin/settings/change-profile-password", json=CHANGE
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == message
+
+
+def test_change_locked_is_a_429():
+    session = _session(_refused(429, "PROFILE_PASSWORD_LOCKED", "Locked for 15 minutes."))
+
+    response = _client(_service(session)).post(
+        "/super-admin/settings/change-profile-password", json=CHANGE
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "PROFILE_PASSWORD_LOCKED"
 
 
 def test_change_when_the_auth_service_is_down():

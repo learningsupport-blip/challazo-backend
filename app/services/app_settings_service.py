@@ -278,6 +278,10 @@ class AppSettingsService:
         except AuthServiceCallError as exc:
             if exc.code == "PROFILE_PASSWORD_INCORRECT":
                 raise ValueError("Current profile password is incorrect") from exc
+            if exc.status_code == 400:
+                # e.g. PROFILE_PASSWORD_INVALID (new password too short or too
+                # long): the page shows the message, like its other errors.
+                raise ValueError(exc.detail) from exc
             raise
 
     def verify_profile_password(self, password: str) -> bool:

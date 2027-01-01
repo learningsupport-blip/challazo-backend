@@ -85,6 +85,26 @@ def test_script_apply_sends_the_stored_hash(capsys, monkeypatch):
     assert SALT not in out and HASH not in out
 
 
+def test_script_already_set_is_not_a_failure(capsys):
+    session = MagicMock()
+    session.request.return_value = MagicMock(status_code=409)
+    session.request.return_value.json.return_value = {
+        "detail": {"code": "PROFILE_PASSWORD_ALREADY_SET", "message": "Already changed"}
+    }
+
+    code = copy_profile_password.main(
+        ["--apply"], firebase=_firebase(_doc()), client=AuthServiceClient(session=session)
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert (
+        "The auth service already has a changed Profile Password, nothing copied." in captured.out
+    )
+    assert captured.err == ""
+    assert SALT not in captured.out + captured.err and HASH not in captured.out + captured.err
+
+
 def test_import_client_call():
     session = MagicMock()
     session.request.return_value = MagicMock(status_code=200)

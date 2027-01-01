@@ -34,6 +34,9 @@ USER_IMPORT_BATCH_SIZE = 500
 
 CATALOG_KINDS = ("products", "universities", "batches")
 
+PROFILE_PASSWORD_PATH = "/internal/settings/profile-password"
+PROFILE_PASSWORD_LOCKED_MESSAGE = "Too many wrong Profile Password attempts. Try again later."
+
 # 409s from POST / PATCH /internal/users the user can fix: passed on as 409, not 502.
 TAKEN_MESSAGES = {
     "EMAIL_TAKEN": "This email is already used by another account",
@@ -284,6 +287,81 @@ class AuthServiceClient:
         if len(emails) > USER_IMPORT_BATCH_SIZE:
             raise ValueError(f"At most {USER_IMPORT_BATCH_SIZE} emails per request")
         return self._must_json("POST", "/internal/users/verification-required", {"emails": emails})
+
+    # ----- Profile Password ------------------------------------------------
+    # The Super Admin Profile Password (Reset Database, Delete hackathon) is
+    # kept by the auth service. A wrong password comes back as
+    # PROFILE_PASSWORD_INCORRECT (400), too many wrong tries as 429
+    # PROFILE_PASSWORD_LOCKED.
+
+    def profile_password_status(self) -> dict[str, Any]:
+        """``GET /internal/settings/profile-password``: ``configured``, ``is_default``."""
+        return self._must_json("GET", PROFILE_PASSWORD_PATH, None)
+
+    def verify_profile_password(self, password: str) -> bool:
+        """``POST .../verify``. False for a wrong password; raises when it can't be checked."""
+        try:
+            response = self._profile_password_call(
+                "POST", f"{PROFILE_PASSWORD_PATH}/verify", {"password": password}
+            )
+        except AuthServiceCallError as exc:
+            if exc.code == "PROFILE_PASSWORD_INCORRECT":
+                return False
+            raise
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            raise AuthServiceCallError(
+                "The auth service sent an answer that could not be read",
+                code="AUTH_SERVICE_SYNC_FAILED",
+                status_code=502,
+            )
+        return result.get("valid") is True
+
+    def change_profile_password(self, current: str, new: str, changed_by: str) -> None:
+        """``PUT /internal/settings/profile-password``."""
+        body = {"current_password": current, "new_password": new, "changed_by": changed_by}
+        self._profile_password_call("PUT", PROFILE_PASSWORD_PATH, body)
+
+    def import_profile_password(self, stored: dict[str, Any]) -> dict[str, Any]:
+        """``POST .../import``: the salt, hash and iterations kept in Firestore before."""
+        return self._must_json("POST", f"{PROFILE_PASSWORD_PATH}/import", stored)
+
+    def _profile_password_call(
+        self, method: str, path: str, body: dict[str, Any]
+    ) -> requests.Response:
+        # The body holds a password: log the path and the answer, never the body.
+        response = self._internal_call(method, path, body)
+        if response.status_code < 300:
+            return response
+        code = _error_code(response)
+        if response.status_code == 429:
+            raise AuthServiceCallError(
+                _error_message(response) or PROFILE_PASSWORD_LOCKED_MESSAGE,
+                code="PROFILE_PASSWORD_LOCKED",
+                status_code=429,
+            )
+        if code == "PROFILE_PASSWORD_INCORRECT" or response.status_code in (401, 403):
+            raise AuthServiceCallError(
+                "Profile password is incorrect",
+                code="PROFILE_PASSWORD_INCORRECT",
+                status_code=400,
+            )
+        if response.status_code == 400:
+            raise AuthServiceCallError(
+                _error_message(response) or "The auth service refused this change",
+                code=code or "BAD_REQUEST",
+                status_code=400,
+            )
+        reason = f"{response.status_code} {code}".strip()
+        logger.warning("Auth service %s %s answered %s", method, path, reason)
+        raise AuthServiceCallError(
+            f"The auth service refused this change ({reason})",
+            code="AUTH_SERVICE_SYNC_FAILED",
+            status_code=502,
+        )
 
     def _must_json(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         response = self._must(method, path, body, refused_as_400=True)

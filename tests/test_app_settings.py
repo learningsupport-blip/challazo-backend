@@ -33,50 +33,14 @@ def test_reset_requires_exact_phrase():
         )
 
 
-def test_hash_roundtrip():
-    salt, digest = AppSettingsService._hash_password("secret-pass")
-    assert AppSettingsService._hash_with_salt("secret-pass", salt) == digest
-    assert AppSettingsService._hash_with_salt("wrong", salt) != digest
-
-
-def test_verify_and_change_profile_password():
-    firebase = MagicMock()
-    service = AppSettingsService(firebase=firebase)
-
-    # First ensure creates the doc
-    firebase.get_document.return_value = None
-    service.ensure_default_profile_password()
-    assert firebase.set_document.called
-    stored = firebase.set_document.call_args[0][2]
-    assert stored["is_default_profile_password"] is True
-
-    firebase.get_document.return_value = stored
-    assert service.verify_profile_password(DEFAULT_PROFILE_PASSWORD) is True
-    assert service.verify_profile_password("wrong-password") is False
-
-    service.change_profile_password(
-        DEFAULT_PROFILE_PASSWORD, "new-secret-99", changed_by="admin-1"
-    )
-    updated = firebase.set_document.call_args[0][2]
-    assert updated["is_default_profile_password"] is False
-    firebase.get_document.return_value = updated
-    assert service.verify_profile_password("new-secret-99") is True
-
-
 def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch):
     firebase = MagicMock()
     storage_client = MagicMock()
     auth_service = MagicMock()
+    auth_service.verify_profile_password.return_value = True
     service = AppSettingsService(
         firebase=firebase, storage_client=storage_client, auth_service=auth_service
     )
-
-    salt, digest = AppSettingsService._hash_password(DEFAULT_PROFILE_PASSWORD)
-    firebase.get_document.return_value = {
-        "profile_password_salt": salt,
-        "profile_password_hash": digest,
-        "is_default_profile_password": True,
-    }
 
     def get_collection(name: str):
         if name == "users":
@@ -105,6 +69,11 @@ def test_reset_database_wipes_collections_and_keeps_only_super_admin(monkeypatch
             preserve_user_id="super-1",
             confirm_phrase="RESET",
         )
+    auth_service.verify_profile_password.assert_called_once_with(DEFAULT_PROFILE_PASSWORD)
+    # The Profile Password is not written back after the wipe any more.
+    assert not any(
+        c.args[:2] == ("app_settings", "security") for c in firebase.set_document.call_args_list
+    )
     wipe_gcs.assert_called_once_with(
         storage_client, "nxt-acad-hackathon-hackathon-evaluations"
     )
@@ -156,12 +125,8 @@ def test_reset_goes_on_when_an_auth_service_delete_fails(monkeypatch):
         AuthServiceCallError("down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502),
         None,
     ]
+    auth_service.verify_profile_password.return_value = True
     service = AppSettingsService(firebase=firebase, auth_service=auth_service)
-    salt, digest = AppSettingsService._hash_password(DEFAULT_PROFILE_PASSWORD)
-    firebase.get_document.return_value = {
-        "profile_password_salt": salt,
-        "profile_password_hash": digest,
-    }
     users = [
         {"id": "super-1", "role": "super_admin"},
         {"id": "a", "role": "admin"},

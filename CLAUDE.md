@@ -78,7 +78,7 @@ Gemini receives the GCS `gs://` URI (no re-download). GCS layout: `submissions/{
 
 ### Startup seeding
 
-`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures the built-in roles, default products and Profile Password. It seeds no logins: the auth service seeds the Super Admin. Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
+`DatabaseSeeder` (`app/utils/seeder.py`) runs in lifespan when `SEED_ON_STARTUP` is true and idempotently ensures the built-in roles and default products. It seeds no logins and no Profile Password: the auth service seeds the Super Admin and keeps the Profile Password (`/internal/settings/profile-password`; the backend asks it for every check, and a failed check counts as wrong). Failures are logged and **do not** abort startup. Extend this seeder; do not add standalone seed scripts.
 
 ## Configuration
 

@@ -32,7 +32,7 @@ app/
   models/              # request and response schemas
   routes/              # HTTP handlers
   services/            # business logic; FirebaseService is the only Admin SDK client
-  utils/seeder.py      # startup roles, products, Profile Password
+  utils/seeder.py      # startup roles and products
 docs/architecture.md   # system design
 tests/                 # pytest
 Dockerfile             # Cloud Run, port 8080
@@ -82,7 +82,7 @@ When `ENVIRONMENT` is not `production`, interactive docs are on:
 
 ### Startup seed
 
-`SEED_ON_STARTUP=true` (the local default) makes sure the built-in Admin and Student roles, the Profile Password and the default products exist: `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL), each only when no product with that name exists.
+`SEED_ON_STARTUP=true` (the local default) makes sure the built-in Admin and Student roles and the default products exist (the Profile Password is on the auth service): `NIAT` (NIAT, all NIAT campuses), `NxtWave Academy` and `NxtWave Launchpad` (NON_NIAT), and `General` (GENERAL), each only when no product with that name exists.
 
 No logins are seeded here. The auth service seeds the Super Admin (`SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` in its own settings), and the Firestore `users` doc is created on that account's first login. Set `SEED_ON_STARTUP=false` in production. A seed failure is logged and does not stop the process.
 
@@ -181,6 +181,32 @@ python -m app.utils.copy_released_verification --apply --env-file .env.developme
 ### Passwords
 
 Change password and forgot password are on the auth service: `/auth-v2/change-password` and `/auth-v2/forgot-password/*`. This backend keeps no passwords.
+
+### Profile Password
+
+The Super Admin Profile Password (asked for by Reset Database and Delete hackathon) is kept by the auth service. The Application Settings routes and their answers are unchanged; behind them, with `X-Internal-Secret`:
+
+- `GET /super-admin/settings` reads `GET /internal/settings/profile-password` (`configured`, `is_default`). `default_profile_password_hint` is `12345678` only while `is_default` is true. If the auth service can't be reached the page still loads, with no hint.
+- Reset Database and Delete hackathon check the password with `POST /internal/settings/profile-password/verify` (`{ "password" }`, answers `{ "valid" }`). It fails closed: if the auth service is down or answers an error, nothing is deleted and the route answers `502 AUTH_SERVICE_UNAVAILABLE` / `AUTH_SERVICE_SYNC_FAILED` or `504 AUTH_SERVICE_TIMEOUT` ("The Profile Password could not be checked, so nothing was changed"). A wrong password is still `400 "Profile password is incorrect"`. Too many wrong tries is `429 PROFILE_PASSWORD_LOCKED` with the auth service's message.
+- `POST /super-admin/settings/change-profile-password` sends `PUT /internal/settings/profile-password` with `current_password`, `new_password` and `changed_by` (the Super Admin's id). A wrong current password (`PROFILE_PASSWORD_INCORRECT`) is still `400 "Current profile password is incorrect"`; a new password under 6 characters or over 72 bytes (`PROFILE_PASSWORD_INVALID`) or any other `400` is passed on as a `400` with the auth service's message; a lock is `429 PROFILE_PASSWORD_LOCKED`.
+
+The auth service's errors are read from `detail.code` (`{"detail": {"code", "message"}}`), like its other errors.
+
+Nothing about it is written to Firestore any more, and the startup seeder no longer creates it. The old `app_settings/security` doc is left in place.
+
+### Copying the Profile Password
+
+A one-time copy, so a Profile Password changed before the move keeps working. `app/utils/copy_profile_password.py` reads `app_settings/security` (`profile_password_salt`, `profile_password_hash`, `is_default_profile_password`) and the iterations (`PROFILE_PASSWORD_PBKDF2_ITERATIONS`, default `120000`), and sends `{ "salt", "hash", "iterations", "is_default" }` to `POST /internal/settings/profile-password/import`. The hash is PBKDF2-HMAC-SHA256 as hex; the salt is a hex string that was hashed as its UTF-8 text. It only reads Firestore, and it never prints the salt or the hash.
+
+```bash
+# Dry run: says whether a password was found, whether it is the default, and the iterations
+python -m app.utils.copy_profile_password --env-file .env.development.local
+
+# Send it; prints the auth service's answer
+python -m app.utils.copy_profile_password --apply --env-file .env.development.local
+```
+
+If Firestore still has the default password, there is nothing to copy and nothing is sent. If the auth service answers `409 PROFILE_PASSWORD_ALREADY_SET` (it was already changed there), the script prints "The auth service already has a changed Profile Password, nothing copied." and exits normally. `--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET`.
 
 ## How a submission is evaluated
 
@@ -411,7 +437,7 @@ The app does not start while `AUTH_SERVICE_URL` or `AUTH_SERVICE_INTERNAL_SECRET
 | `ALLOWED_ORIGINS` | localhost and the Vercel app | CORS allow-list, credentials on |
 | `COOKIE_SAMESITE` | `lax` | `none` for cross-origin HTTPS |
 | `CSRF_PROTECTION` | `true` | Require `X-CSRF-Token` on mutations |
-| `SEED_ON_STARTUP` | `true` | Seed the built-in roles, products and Profile Password |
+| `SEED_ON_STARTUP` | `true` | Seed the built-in roles and products |
 | `EVALUATION_JOB_MODE` | `auto` | Cloud Tasks when queue, target, and secret are set; otherwise in-process |
 | `EMAIL_PROVIDER` | console in development | `smtp` (Brevo) or `firestore` |
 | `GITHUB_AI_EVALUATION_URL` | analyser Cloud Run URL | GitHub scoring service |

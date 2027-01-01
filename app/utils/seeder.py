@@ -26,9 +26,10 @@ class DatabaseSeeder:
     """
     Seeder for initializing database with bootstrap data.
 
-    On startup this ensures the built-in Admin role, the default products and
-    the Profile Password exist. Logins are not seeded here: the auth service
-    seeds the Super Admin, and its ``users`` doc is mirrored on first login.
+    On startup this ensures the built-in Admin role and the default products
+    exist. Logins and the Profile Password are not seeded here: the auth
+    service keeps both, and the Super Admin's ``users`` doc is mirrored on
+    first login.
     """
 
     def __init__(self, firebase: FirebaseService | None = None):
@@ -45,7 +46,6 @@ class DatabaseSeeder:
             logger.info("Starting database seeding...")
             self._seed_builtin_admin_role()
             self._seed_products()
-            self._seed_profile_password()
             self._backfill_legacy_users()
             logger.info("Database seeding completed successfully!")
             return True
@@ -72,15 +72,6 @@ class DatabaseSeeder:
                 logger.info("Seeded products: %s", ", ".join(created))
         except Exception as e:
             logger.warning("Could not seed products: %s", str(e))
-
-    def _seed_profile_password(self) -> None:
-        """Idempotently seed admin Profile Password (default ``12345678``)."""
-        try:
-            from app.services.app_settings_service import AppSettingsService
-
-            AppSettingsService(firebase=self.firebase).ensure_default_profile_password()
-        except Exception as e:
-            logger.warning("Could not seed admin Profile Password: %s", str(e))
 
     def _backfill_legacy_users(self) -> None:
         try:

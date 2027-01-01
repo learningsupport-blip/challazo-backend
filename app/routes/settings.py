@@ -128,8 +128,11 @@ async def change_profile_password(
     Change the admin Profile Password (same UX pattern as ``/auth/change-password``).
 
     Requires the current Profile Password, then new + confirm. This password is
-    separate from the Firebase login password and is used for destructive
-    actions such as Reset Database.
+    separate from the login password, is kept by the auth service, and is used
+    for destructive actions such as Reset Database. 429
+    ``PROFILE_PASSWORD_LOCKED`` after too many wrong tries; 502
+    ``AUTH_SERVICE_UNAVAILABLE`` / ``AUTH_SERVICE_SYNC_FAILED`` or 504
+    ``AUTH_SERVICE_TIMEOUT`` when the auth service can't be asked.
     """
     try:
         await run_sync(
@@ -142,6 +145,8 @@ async def change_profile_password(
         # 400, not 401. A wrong Profile Password is not an expired login, and
         # the SPA treats every 401 as "signed out".
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except AuthServiceCallError as e:
+        raise http_exception_from_app_error(e) from e
     except AppError:
         raise
     except Exception as e:
@@ -164,7 +169,8 @@ async def reset_database(
     Delete application documents from Firestore (hackathons, submissions, …).
 
     Requires a valid Profile Password and ``confirm_phrase: "RESET"``.
-    Admin user accounts and the Profile Password setting are preserved.
+    Admin user accounts and the Profile Password setting are preserved. If the
+    auth service can't check the password, nothing is deleted.
     """
     try:
         result = await run_sync(
@@ -175,6 +181,8 @@ async def reset_database(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except AuthServiceCallError as e:
+        raise http_exception_from_app_error(e) from e
     except AppError:
         raise
     except Exception as e:
@@ -313,7 +321,11 @@ async def delete_hackathon_and_submissions(
 
     Requires the Profile Password and the hackathon name. Student accounts stay.
     """
-    if not await run_sync(settings.verify_profile_password, request.profile_password):
+    try:
+        valid = await run_sync(settings.verify_profile_password, request.profile_password)
+    except AuthServiceCallError as exc:
+        raise http_exception_from_app_error(exc) from exc
+    if not valid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Profile password is incorrect",

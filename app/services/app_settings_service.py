@@ -1,15 +1,14 @@
 """
 Application settings — admin Profile Password and Firestore DB reset.
+
+The Profile Password itself is kept by challazo-auth-service.
 """
 
 from __future__ import annotations
 from app.utils.time import now_ist_iso
 
-import hashlib
-import hmac
 import logging
 import os
-import secrets
 from typing import Any
 
 from google.cloud import storage
@@ -80,7 +79,6 @@ WIPEABLE_COLLECTIONS: tuple[str, ...] = (
 AI_PROMPT_DOCUMENT_IDS: tuple[str, ...] = ("checklist", "analyze_video")
 
 SETTINGS_COLLECTION = "app_settings"
-SETTINGS_DOC_ID = "security"
 
 
 class AppSettingsService:
@@ -98,8 +96,14 @@ class AppSettingsService:
 
     def get_settings_public(self) -> dict[str, Any]:
         """Flags for the Application Settings UI (never returns the password)."""
-        doc = self._get_security_doc()
-        is_default = bool(doc.get("is_default_profile_password"))
+        try:
+            stored = self.auth_service.profile_password_status()
+        except AuthServiceCallError as exc:
+            # Keep the page usable; the password is still checked on every
+            # destructive action, and that check fails closed.
+            logger.warning("Could not read the Profile Password status: %s", exc)
+            stored = {"configured": True, "is_default": False}
+        is_default = stored.get("is_default") is True
         bucket = resolve_evaluation_bucket_name()
         wipeable = list(WIPEABLE_COLLECTIONS) + [
             "users (except super admin)",
@@ -108,7 +112,7 @@ class AppSettingsService:
         if bucket:
             wipeable.append(f"gcs objects in gs://{bucket}")
         return {
-            "profile_password_configured": bool(doc.get("profile_password_hash")),
+            "profile_password_configured": stored.get("configured") is True,
             "default_profile_password_hint": (DEFAULT_PROFILE_PASSWORD if is_default else None),
             "wipeable_collections": wipeable,
             "evaluation_bucket_name": bucket,
@@ -262,65 +266,41 @@ class AppSettingsService:
             "workers": workers,
         }
 
-    def ensure_default_profile_password(self) -> None:
-        """Idempotently seed Profile Password to ``12345678`` when missing."""
-        existing = self.firebase.get_document(SETTINGS_COLLECTION, SETTINGS_DOC_ID)
-        if existing and existing.get("profile_password_hash"):
-            return
-        now = now_ist_iso()
-        salt, password_hash = self._hash_password(DEFAULT_PROFILE_PASSWORD)
-        self.firebase.set_document(
-            SETTINGS_COLLECTION,
-            SETTINGS_DOC_ID,
-            {
-                "profile_password_salt": salt,
-                "profile_password_hash": password_hash,
-                "is_default_profile_password": True,
-                "created_at": (existing or {}).get("created_at") or now,
-                "updated_at": now,
-            },
-        )
-        logger.info("Seeded default admin Profile Password")
-
     def change_profile_password(
         self,
         current_password: str,
         new_password: str,
         changed_by: str,
     ) -> None:
-        """Verify current Profile Password, then store a new hash."""
-        if not self.verify_profile_password(current_password):
-            raise ValueError("Current profile password is incorrect")
-        now = now_ist_iso()
-        salt, password_hash = self._hash_password(new_password)
-        existing = self._get_security_doc()
-        self.firebase.set_document(
-            SETTINGS_COLLECTION,
-            SETTINGS_DOC_ID,
-            {
-                "profile_password_salt": salt,
-                "profile_password_hash": password_hash,
-                "is_default_profile_password": False,
-                "created_at": existing.get("created_at") or now,
-                "updated_at": now,
-                "updated_by": changed_by,
-            },
-        )
+        """The auth service checks the current Profile Password and saves the new one."""
+        try:
+            self.auth_service.change_profile_password(current_password, new_password, changed_by)
+        except AuthServiceCallError as exc:
+            if exc.code == "PROFILE_PASSWORD_INCORRECT":
+                raise ValueError("Current profile password is incorrect") from exc
+            if exc.status_code == 400:
+                # e.g. PROFILE_PASSWORD_INVALID (new password too short or too
+                # long): the page shows the message, like its other errors.
+                raise ValueError(exc.detail) from exc
+            raise
 
     def verify_profile_password(self, password: str) -> bool:
-        doc = self._get_security_doc()
-        salt = doc.get("profile_password_salt")
-        expected = doc.get("profile_password_hash")
-        if not salt or not expected:
-            # Auto-heal if seeder never ran.
-            self.ensure_default_profile_password()
-            doc = self._get_security_doc()
-            salt = doc.get("profile_password_salt")
-            expected = doc.get("profile_password_hash")
-        if not salt or not expected:
-            return False
-        candidate = self._hash_with_salt(password, salt)
-        return hmac.compare_digest(candidate, expected)
+        """
+        Checked by the auth service. Fails closed: when it can't be asked, this
+        raises, so nothing destructive runs without a real check.
+        """
+        try:
+            return self.auth_service.verify_profile_password(password)
+        except AuthServiceCallError as exc:
+            if exc.code == "PROFILE_PASSWORD_LOCKED":
+                raise
+            logger.warning("Profile Password could not be checked: %s", exc)
+            raise AuthServiceCallError(
+                "The Profile Password could not be checked, so nothing was changed. "
+                "Try again in a moment.",
+                code=exc.code or "AUTH_SERVICE_SYNC_FAILED",
+                status_code=exc.status_code,
+            ) from exc
 
     def reset_database(
         self,
@@ -334,7 +314,8 @@ class AppSettingsService:
         Admin, and all objects in the evaluation GCS bucket.
 
         Preserves:
-        - ``app_settings/security`` (Profile Password)
+        - ``app_settings/security`` (the old Profile Password doc; the
+          password itself is on the auth service)
         - Firestore ``users`` with ``role == super_admin``, and their auth
           service logins
         - Built-in Admin and Student role documents (rewritten after the wipe)
@@ -390,12 +371,11 @@ class AppSettingsService:
         # ``ai_evaluation_prompts`` empty. Evaluation falls back to in-code
         # defaults until an admin saves prompts in the AI prompts UI.
 
-        # Fresh startup writes the built-in Admin and Student roles, and the
-        # Profile Password when it is missing.
+        # Fresh startup writes the built-in Admin and Student roles. The
+        # Profile Password is on the auth service and is not touched.
         from app.services.access_service import AccessService
 
         AccessService(firebase=self.firebase).seed_builtin_admin_role()
-        self.ensure_default_profile_password()
 
         logger.warning(
             "Admin %s reset Firestore application data. Counts=%s",
@@ -444,22 +424,3 @@ class AppSettingsService:
             # Do not fail the whole reset if GCS wipe fails — Firestore/Auth
             # cleanup already ran. Surface zero so admins can retry / manual wipe.
             return 0
-
-    def _get_security_doc(self) -> dict[str, Any]:
-        return self.firebase.get_document(SETTINGS_COLLECTION, SETTINGS_DOC_ID) or {}
-
-    @staticmethod
-    def _hash_password(password: str) -> tuple[str, str]:
-        salt = secrets.token_hex(16)
-        return salt, AppSettingsService._hash_with_salt(password, salt)
-
-    @staticmethod
-    def _hash_with_salt(password: str, salt: str) -> str:
-        iterations = int(os.getenv("PROFILE_PASSWORD_PBKDF2_ITERATIONS", "120000"))
-        digest = hashlib.pbkdf2_hmac(
-            "sha256",
-            password.encode("utf-8"),
-            salt.encode("utf-8"),
-            iterations,
-        )
-        return digest.hex()

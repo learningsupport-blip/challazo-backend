@@ -1,5 +1,5 @@
 """
-Email codes for the staff first-login profile and for account verification.
+Email codes for the staff first-login profile.
 
 Sign-up, login and password reset are on challazo-auth-service. Firestore
 collection ``verification_sessions`` holds short-lived state. OTP codes are
@@ -42,7 +42,6 @@ logger = logging.getLogger(__name__)
 SESSIONS = "verification_sessions"
 RATE_LIMITS = "otp_rate_limits"
 PURPOSE_STAFF_PROFILE = "staff_profile"
-PURPOSE_ACCOUNT = "account_verification"
 SESSION_TTL = timedelta(minutes=30)
 OTP_TTL = timedelta(minutes=10)
 RESEND_COOLDOWN = timedelta(seconds=60)
@@ -222,73 +221,6 @@ class VerificationService:
             },
         )
 
-    def start_account_verification(self, user_id: str) -> dict[str, Any]:
-        """Open an email code session for an account Super Admin has asked to verify."""
-        from app.services.app_settings_service import (
-            AppSettingsService,
-            verification_due_for,
-        )
-
-        user = self.user_service.get_user(user_id) or {}
-        if str(user.get("role") or "") not in ("student", "evaluator", "admin", "custom"):
-            raise ForbiddenError(
-                "This account does not use registration verification",
-                code="VERIFICATION_NOT_REQUIRED",
-            )
-        if user.get("verification_required") is not True:
-            raise ForbiddenError(
-                "Verification has not been requested for this account",
-                code="VERIFICATION_NOT_REQUIRED",
-            )
-        config = AppSettingsService(firebase=self.firebase).get_registration_config()
-        due = verification_due_for(user, config)
-        if not due["email"]:
-            raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
-
-        email = str(user.get("email") or "").strip().lower()
-        session_id = new_uuid()
-        doc = self._new_session_doc(
-            email,
-            None,
-            self._now(),
-            role=str(user.get("role") or "student"),
-            purpose=PURPOSE_ACCOUNT,
-            user_id=user_id,
-        )
-        self.firebase.set_document(SESSIONS, session_id, doc)
-        return {"session_id": session_id, "email": email, "email_required": True}
-
-    def finish_account_verification(self, user_id: str, session_id: str) -> dict[str, Any]:
-        """Store the verified email and clear the popup flag."""
-        from app.services.app_settings_service import (
-            AppSettingsService,
-            verification_due_for,
-        )
-
-        user = self.user_service.get_user(user_id) or {}
-        session = self._load_session(session_id)
-        self._assert_purpose(session, PURPOSE_ACCOUNT)
-        if str(session.get("user_id") or "") != user_id:
-            raise ForbiddenError(
-                "This verification session belongs to another account",
-                code="SESSION_INVALID",
-            )
-        config = AppSettingsService(firebase=self.firebase).get_registration_config()
-        due = verification_due_for(user, config)
-        email = str(user.get("email") or "").strip().lower()
-        session_email = str(session.get("email") or "").strip().lower()
-        if not due["email"]:
-            raise BadRequestError("Nothing left to verify", code="ALREADY_VERIFIED")
-        if not session.get("email_verified") or session_email != email:
-            raise ForbiddenError("Email must be verified", code="NOT_VERIFIED")
-
-        self.user_service.update_user(
-            user_id,
-            {"email_verified": True, "verification_required": False},
-        )
-        self.firebase.delete_document(SESSIONS, session_id)
-        return self.user_service.get_user(user_id) or {}
-
     def start_staff_profile(self, user_id: str, request: StaffProfileStartRequest) -> str:
         """Open an email code session for a Super Admin-created login."""
         user = self._require_staff_profile(user_id)
@@ -331,13 +263,7 @@ class VerificationService:
                 "This verification session belongs to another account",
                 code="SESSION_INVALID",
             )
-        from app.services.app_settings_service import AppSettingsService, channels_for_role
-
-        channels = channels_for_role(
-            AppSettingsService(firebase=self.firebase).get_registration_config(),
-            str(user.get("role") or "admin"),
-        )
-        email_on = channels["email_verification_enabled"]
+        email_on = self._email_code_on(str(user.get("role") or "admin"))
         if email_on and not session.get("email_verified"):
             raise ForbiddenError(
                 "Email must be verified before this profile can be saved",
@@ -393,6 +319,15 @@ class VerificationService:
             "email_verified": email_on,
             "phone_verified": False,
         }
+
+    def _email_code_on(self, role: str) -> bool:
+        """The auth service's email switch for this role; on when it can't be read."""
+        key = "application_access" if role in ("admin", "custom") else role
+        config = self.user_service.auth_service.fetch_registration_config()
+        switches = (config or {}).get(key)
+        if not isinstance(switches, dict):
+            return True
+        return switches.get("email_verification_enabled") is not False
 
     def _require_staff_profile(self, user_id: str) -> dict[str, Any]:
         user = self.user_service.get_user(user_id)

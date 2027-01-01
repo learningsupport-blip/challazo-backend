@@ -138,13 +138,11 @@ def _current_user(user_id: str, user_data: dict, user_service: UserService) -> C
 
 
 # Signed-in routes a user may still call while ``profile_completed`` is false.
-# /auth-v2/* (the student profile, logout), GET /products, and the campus and
-# batch lists don't go through this check, so they are never blocked.
+# /auth-v2/* (the student and staff profiles, logout), GET /products, and the
+# campus and batch lists don't go through this check, so they are never blocked.
 _PROFILE_SETUP_PATHS = (
     "/auth/me",
     "/auth/csrf",
-    "/auth/profile/start",
-    "/auth/profile/complete",
 )
 
 

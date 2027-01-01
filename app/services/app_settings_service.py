@@ -33,7 +33,6 @@ from app.services.evaluation_routing import (
 from app.services.firebase import FirebaseService
 from app.services.hackathon_registration_service import COUNTS, REGISTRATIONS
 from app.services.team_service import TEAMS, ENROLLMENTS, JOIN_CODES
-from app.services.verification_service import RATE_LIMITS, SESSIONS
 from app.utils.gcs_video import (
     build_storage_client,
     resolve_evaluation_bucket_name,
@@ -70,8 +69,9 @@ WIPEABLE_COLLECTIONS: tuple[str, ...] = (
     "roles",
     # Job rows left by an older worker. Not written by this service.
     "github_analysis_jobs",
-    SESSIONS,
-    RATE_LIMITS,
+    # Old email code sessions and rate limits. Not written any more.
+    "verification_sessions",
+    "otp_rate_limits",
     MAIL_COLLECTION,
 )
 

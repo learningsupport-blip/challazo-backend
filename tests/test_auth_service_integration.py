@@ -360,14 +360,15 @@ def test_pending_evaluator_login_is_refused_by_the_auth_service():
 
 
 @pytest.mark.parametrize("path", ["profile/start", "profile/complete"])
-def test_auth_service_staff_profile_is_refused(path):
+def test_staff_profile_is_forwarded_to_the_auth_service(path):
     fake = FakeAuthClient()
 
-    response = _proxy_client(fake).post(f"/auth-v2/{path}", json={})
+    response = _proxy_client(fake).post(f"/auth-v2/{path}", json={"email": "a@x.com"})
 
-    assert response.status_code == 404
-    assert response.json()["detail"]["code"] == "NOT_FOUND"
-    assert fake.forwarded == []
+    assert response.status_code == 200
+    assert [(call["method"], call["path"]) for call in fake.forwarded] == [
+        ("POST", f"/auth/{path}")
+    ]
 
 
 EVALUATOR_ID = "7d3f1c2e-0b4a-4c1d-9e8f-123456789abc"
@@ -793,11 +794,36 @@ def test_admin_from_the_auth_service_must_finish_the_profile():
     assert user.profile_completed is False
     assert "overview" in user.permissions
     assert "auth_source" not in firebase.get_document("users", STAFF_ID)
-    # The first-login profile stays on the backend routes.
     with pytest.raises(HTTPException) as exc:
         auth_middleware._enforce_profile_ready(user, "/admin/overview")
     assert exc.value.detail["code"] == "PROFILE_INCOMPLETE"
-    auth_middleware._enforce_profile_ready(user, "/auth/profile/complete")
+    auth_middleware._enforce_profile_ready(user, "/auth/me")
+
+
+def test_profile_finished_on_the_auth_service_shows_on_the_next_request():
+    key = _rsa_key()
+    firebase = FakeFirebase()
+    fake = FakeAuthClient(jwks={"keys": [_jwk(key, "k1")]}, users={STAFF_ID: _remote_staff()})
+    token = _staff_token(key, "admin", profile_completed=False)
+    assert _authenticate(token, firebase, fake).profile_completed is False
+
+    fake.users[STAFF_ID] = _remote_staff(
+        profile_completed=True,
+        employee_id="EMP-7",
+        mobile_number="9876543210",
+        email_verified=True,
+    )
+    # Same access token as before the profile was done.
+    user = _authenticate(token, firebase, fake)
+
+    assert user.profile_completed is True
+    auth_middleware._enforce_profile_ready(user, "/admin/overview")
+    saved = firebase.get_document("users", STAFF_ID)
+    assert (saved["employee_id"], saved["mobile_no"], saved["email_verified"]) == (
+        "EMP-7",
+        "+919876543210",
+        True,
+    )
 
 
 def test_custom_role_permissions_come_from_firestore_not_the_token():

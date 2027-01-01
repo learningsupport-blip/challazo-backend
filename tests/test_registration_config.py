@@ -224,31 +224,6 @@ def test_a_put_the_auth_service_refuses_is_a_400_with_its_message():
     )
 
 
-# ----- public registration config (staff profile) ---------------------------
-
-
-def test_fetch_registration_config_reads_the_public_route():
-    session = MagicMock()
-    session.get.return_value = _reply(200, STATUS)
-
-    assert AuthServiceClient(session=session).fetch_registration_config() == STATUS
-    assert session.get.call_args.args == (f"{AUTH_URL}/auth/registration-config",)
-
-
-@pytest.mark.parametrize(
-    "outcome",
-    [requests.ConnectionError(), requests.Timeout(), _reply(503), _reply(200)],
-)
-def test_fetch_registration_config_is_none_when_it_cannot_be_read(outcome):
-    session = MagicMock()
-    if isinstance(outcome, Exception):
-        session.get.side_effect = outcome
-    else:
-        session.get.return_value = outcome
-
-    assert AuthServiceClient(session=session).fetch_registration_config() is None
-
-
 # ----- removed from the backend ----------------------------------------------
 
 

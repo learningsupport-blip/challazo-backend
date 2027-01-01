@@ -54,10 +54,9 @@ FORWARDED_COOKIE_PATH = "/"
 OLD_REFRESH_COOKIE_PATH = PROXY_PREFIX
 _FORWARDED_HEADERS = ("content-type", "accept", "accept-language", "user-agent")
 # Answers after which users/{id} is created or refreshed.
-MIRROR_PATHS = frozenset({"login", "register/complete", "student-profile/complete"})
-# The staff first-login profile is this backend's /auth/profile/*, never the
-# auth service's own.
-REFUSED_PREFIX = "profile/"
+MIRROR_PATHS = frozenset(
+    {"login", "register/complete", "student-profile/complete", "profile/complete"}
+)
 # Evaluator sign-up answers without a token (the account waits for approval),
 # so it is mirrored from the answer's user_id instead.
 EVALUATOR_SIGNUP_PATH = "register/evaluator/complete"
@@ -81,9 +80,6 @@ async def forward_to_auth_service(
     client: AuthServiceClient = Depends(get_auth_service_client),
     mirror: AuthMirrorService = Depends(get_auth_mirror),
 ) -> Response:
-    if path.strip("/").startswith(REFUSED_PREFIX):
-        return _error(404, "NOT_FOUND", "Use /auth/profile/start and /auth/profile/complete")
-
     body = await request.body()
     try:
         forwarded = await run_sync(

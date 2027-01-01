@@ -9,17 +9,11 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-import tests.test_staff_profile as staff_profile
-from app.dependencies import (
-    get_access_service,
-    get_user_service,
-    get_verification_service,
-)
+from app.dependencies import get_access_service, get_user_service
 from app.exceptions import BadRequestError, ConflictError, InfrastructureError
 from app.main import app
 from app.middleware.auth_middleware import (
     get_admin_user,
-    get_current_user,
     get_super_admin_user,
 )
 from app.models.access_model import (
@@ -29,10 +23,6 @@ from app.models.access_model import (
     StaffUserUpdateRequest,
 )
 from app.models.user_model import CurrentUser
-from app.models.verification_model import (
-    StaffProfileCompleteRequest,
-    StaffProfileStartRequest,
-)
 from app.services.access_service import AccessService
 from app.services.auth_mirror_service import AuthMirrorService
 from app.services.auth_service_client import AuthServiceCallError, AuthServiceClient
@@ -81,9 +71,6 @@ class RecordingClient(AuthServiceClient):
     def remove_role(self, role_id):
         self.calls.append(("remove_role", role_id))
 
-    def fetch_registration_config(self):
-        return None
-
 
 def _down():
     return AuthServiceCallError("down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502)
@@ -116,8 +103,6 @@ def _reply(status_code, code=None, body=None):
 
 def _session(reply):
     session = MagicMock()
-    # The public registration config can't be read: the email switch counts as on.
-    session.get.return_value = _reply(503)
     if isinstance(reply, Exception):
         session.request.side_effect = reply
     else:
@@ -768,7 +753,7 @@ def test_mirror_never_overwrites_staff_fields():
         {
             "role": "admin",
             "custom_role_id": None,
-            "profile_completed": False,
+            "profile_completed": True,
             "employee_id": "OLD",
             "auth_source": "auth_service",
         },
@@ -778,7 +763,7 @@ def test_mirror_never_overwrites_staff_fields():
 
     doc = firebase.get_document("users", "auth-1")
     assert (doc["role"], doc["custom_role_id"]) == ("admin", None)
-    assert doc["profile_completed"] is False
+    assert doc["profile_completed"] is True
     assert doc["employee_id"] == "OLD"
     assert doc["auth_synced_at"]
     assert saved["role"] == "admin"
@@ -840,55 +825,6 @@ def test_sync_roles_errors():
     assert response.json()["detail"]["code"] == "AUTH_SERVICE_SYNC_FAILED"
 
 
-def _verified_staff_profile(client):
-    service, firebase = staff_profile._service()
-    service.user_service.auth_service = client
-    session_id = service.start_staff_profile(
-        "staff-1",
-        StaffProfileStartRequest(email="ada@challazo.com"),
-    )
-    firebase.update_document("verification_sessions", session_id, {"email_verified": True})
-    request = StaffProfileCompleteRequest(
-        session_id=session_id,
-        email="ada@challazo.com",
-        mobile_number="+919876543210",
-        employee_id="EMP-1",
-    )
-    return service, firebase, request
-
-
-def test_staff_profile_complete_is_sent_to_auth_service_first():
-    client = RecordingClient()
-    service, firebase, request = _verified_staff_profile(client)
-
-    service.complete_staff_profile("staff-1", request)
-
-    assert client.calls == [
-        (
-            "update_user",
-            "staff-1",
-            {
-                "profile_completed": True,
-                "employee_id": "EMP-1",
-                "mobile_number": "9876543210",
-                "email_verified": True,
-                "phone_verified": False,
-            },
-        )
-    ]
-    assert firebase.get_document("users", "staff-1")["profile_completed"] is True
-
-
-def test_failed_auth_service_profile_keeps_the_profile_open():
-    service, firebase, request = _verified_staff_profile(RecordingClient(error=_down()))
-
-    with pytest.raises(AuthServiceCallError):
-        service.complete_staff_profile("staff-1", request)
-
-    assert firebase.get_document("users", "staff-1")["profile_completed"] is False
-    assert firebase.get_document("verification_sessions", request.session_id) is not None
-
-
 TAKEN = [
     ("PHONE_TAKEN", "This mobile number is already used by another account"),
     ("EMPLOYEE_ID_TAKEN", "This employee ID is already used by another account"),
@@ -905,40 +841,6 @@ def test_taken_in_the_auth_service_is_a_409(code, message):
     assert exc.value.status_code == 409
     assert exc.value.code == code
     assert exc.value.detail == message
-
-
-@pytest.mark.parametrize("code, message", TAKEN)
-def test_taken_in_the_auth_service_saves_nothing(code, message):
-    session = _session(_reply(409, code))
-    service, firebase, request = _verified_staff_profile(AuthServiceClient(session=session))
-
-    with pytest.raises(AuthServiceCallError) as exc:
-        service.complete_staff_profile("staff-1", request)
-
-    assert exc.value.code == code
-    user = firebase.get_document("users", "staff-1")
-    assert user["profile_completed"] is False
-    assert not user.get("employee_id")
-    assert firebase.get_document("verification_sessions", request.session_id) is not None
-    # The auth service was asked once, and before anything was written.
-    assert session.request.call_count == 1
-
-
-def test_profile_route_answers_409_phone_taken():
-    session = _session(_reply(409, "PHONE_TAKEN"))
-    service, _, request = _verified_staff_profile(AuthServiceClient(session=session))
-    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-        user_id="staff-1", email="ada@challazo.com", name="Ada", role="admin"
-    )
-    app.dependency_overrides[get_verification_service] = lambda: service
-
-    response = TestClient(app).post("/auth/profile/complete", json=request.model_dump())
-
-    assert response.status_code == 409
-    assert response.json()["detail"] == {
-        "code": "PHONE_TAKEN",
-        "message": "This mobile number is already used by another account",
-    }
 
 
 def test_ten_digit_mobile():

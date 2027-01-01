@@ -4,7 +4,8 @@ Firestore copy of auth service users.
 The rest of the backend reads ``users/{id}``, so an auth service user gets a
 document there with the same id (``legacy_uid`` for a user migrated from
 Firebase). Students follow the auth service. For staff (any other role) Firestore owns
-the doc: it is filled once, when it is created.
+the doc: it is filled once, when it is created. The one exception is the staff
+first-login profile, which is done on the auth service and copied here once.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import logging
 import time
 from typing import Any
 
-from app.exceptions import NotFoundError
+from app.exceptions import InfrastructureError, NotFoundError
 from app.services.auth_service_client import AuthServiceClient
 from app.services.firebase import FirebaseService
 from app.utils.phone import ten_digit_mobile
@@ -71,6 +72,8 @@ class AuthMirrorService:
         auth_id = str(claims.get("sub") or "")
         existing = self.firebase.get_document(USERS, user_id)
         if existing and not self._is_stale(existing, claims):
+            if awaits_staff_profile(existing):
+                return self._pick_up_staff_profile(existing, auth_id, user_id)
             return existing
 
         remote = self.client.fetch_user(auth_id)
@@ -82,6 +85,23 @@ class AuthMirrorService:
         if saved is None:
             raise NotFoundError("User not found in database")
         return saved
+
+    def _pick_up_staff_profile(
+        self, existing: dict[str, Any], auth_id: str, user_id: str
+    ) -> dict[str, Any]:
+        """
+        The staff first-login profile is filled in on the auth service. Until
+        Firestore has it, ask the auth service on each request, so the request
+        right after the profile is done already sees it.
+        """
+        try:
+            remote = self.client.fetch_user(auth_id)
+        except InfrastructureError as exc:
+            logger.warning("Could not check the staff profile for %s: %s", user_id, exc)
+            return existing
+        if not remote:
+            return existing
+        return self.save(remote, existing=existing, user_id=user_id) or existing
 
     def sync_user(self, auth_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
         """Fetch one user from the auth service and mirror it (as ``user_id`` when given)."""
@@ -118,8 +138,12 @@ class AuthMirrorService:
         staff = is_staff(remote) or (existing is not None and is_staff(existing))
         if existing and staff:
             # Firestore owns staff data (role, custom role, approval, profile).
-            # Only note that the user was seen.
-            seen = {"auth_synced_at": int(time.time())}
+            # Only note that the user was seen, and copy the first-login
+            # profile once the auth service has it.
+            seen: dict[str, Any] = {"auth_synced_at": int(time.time())}
+            if awaits_staff_profile(existing) and remote.get("profile_completed") is True:
+                seen.update(staff_profile_fields(remote))
+                seen["updated_at"] = now
             self.firebase.update_document(USERS, user_id, seen)
             return {**existing, **seen, "id": user_id}
         if existing:
@@ -162,6 +186,22 @@ def is_staff(user: dict[str, Any]) -> bool:
     """Any role but student: super_admin, admin, custom or evaluator."""
     role = user.get("role")
     return bool(role) and role != "student"
+
+
+def awaits_staff_profile(doc: dict[str, Any]) -> bool:
+    """An admin or custom-role user who has not finished the first-login profile."""
+    return doc.get("role") in ("admin", "custom") and doc.get("profile_completed") is False
+
+
+def staff_profile_fields(remote: dict[str, Any]) -> dict[str, Any]:
+    """What the staff first-login profile on the auth service sets."""
+    return {
+        "employee_id": remote.get("employee_id") or None,
+        "mobile_no": _plus_91(remote),
+        "email_verified": bool(remote.get("email_verified")),
+        "phone_verified": bool(remote.get("phone_verified")),
+        "profile_completed": True,
+    }
 
 
 def _names(remote: dict[str, Any]) -> dict[str, str]:

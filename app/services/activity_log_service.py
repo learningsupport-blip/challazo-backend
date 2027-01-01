@@ -60,8 +60,6 @@ _OUTCOME_LABELS = {
 _OPERATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("PATCH", "/auth/me", "Auth", "Updated profile"),
     ("POST", "/auth-v2/login", "Auth", "Signed in"),
-    ("POST", "/auth/profile/start", "Auth", "Started profile verification"),
-    ("POST", "/auth/profile/complete", "Auth", "Completed profile"),
     ("DELETE", "/admin/user/", "Students", "Deleted a student"),
     ("DELETE", "/admin/evaluators/", "Evaluators", "Deleted an evaluator"),
     ("POST", "/admin/evaluators/", "Evaluators", "Approved an evaluator"),

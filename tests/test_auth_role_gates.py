@@ -28,7 +28,7 @@ def test_incomplete_staff_profile_blocks_app_screens():
         profile_completed=False,
     )
     _enforce_profile_ready(user, "/auth/me")
-    _enforce_profile_ready(user, "/auth/profile/complete")
+    _enforce_profile_ready(user, "/auth/csrf")
     with pytest.raises(HTTPException) as exc:
         _enforce_profile_ready(user, "/hackathons")
     assert exc.value.status_code == 403

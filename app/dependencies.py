@@ -34,7 +34,6 @@ from app.services.team_service import TeamService
 from app.services.theme_service import ThemeService
 from app.services.university_service import UniversityService
 from app.services.user_service import UserService
-from app.services.verification_service import VerificationService
 from app.utils.gcs_video import build_storage_client
 
 if TYPE_CHECKING:
@@ -68,7 +67,6 @@ class AppContainer:
     submission_service: SubmissionService
     evaluation_job_service: EvaluationJobService
     app_settings_service: AppSettingsService
-    verification_service: VerificationService
     access_service: AccessService
     product_service: ProductService
 
@@ -138,7 +136,6 @@ def build_app_container() -> AppContainer:
         storage_client=storage_client,
     )
     product_service = ProductService(firebase=firebase)
-    verification_service = VerificationService(firebase=firebase, user_service=user_service)
     access_service = AccessService(firebase=firebase)
 
     logger.info("App service container initialized (shared Firebase + GCS clients)")
@@ -159,7 +156,6 @@ def build_app_container() -> AppContainer:
         submission_service=submission_service,
         evaluation_job_service=evaluation_job_service,
         app_settings_service=app_settings_service,
-        verification_service=verification_service,
         access_service=access_service,
         product_service=product_service,
     )
@@ -259,10 +255,6 @@ def get_hackathon_export_service(request: Request) -> HackathonExportService:
         user_service=container.user_service,
         metric_scoring_service=container.metric_scoring_service,
     )
-
-
-def get_verification_service(request: Request) -> VerificationService:
-    return get_container(request).verification_service
 
 
 def get_product_service(request: Request) -> ProductService:

@@ -105,7 +105,7 @@ class UserResponse(BaseModel):
         True,
         description=(
             "False until the first-login profile is saved: a Super Admin-created "
-            "admin or custom user (POST /auth/profile/complete), or a student who "
+            "admin or custom user (POST /auth-v2/profile/complete), or a student who "
             "signed up with the short form (POST /auth-v2/student-profile/complete)."
         ),
     )

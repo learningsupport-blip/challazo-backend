@@ -285,25 +285,6 @@ class AuthServiceClient:
             raise ValueError(f"At most {USER_IMPORT_BATCH_SIZE} emails per request")
         return self._must_json("POST", "/internal/users/verification-required", {"emails": emails})
 
-    def fetch_registration_config(self) -> dict[str, Any] | None:
-        """Public ``GET /auth/registration-config``. None (logged) when it can't be read."""
-        try:
-            response = self.session.get(
-                f"{auth_service_url()}/auth/registration-config",
-                timeout=INTERNAL_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            logger.warning("Could not read the auth service registration config: %s", exc)
-            return None
-        if response.status_code >= 300:
-            logger.warning("Auth service registration config answered %s", response.status_code)
-            return None
-        try:
-            config = response.json()
-        except ValueError:
-            return None
-        return config if isinstance(config, dict) else None
-
     def _must_json(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         response = self._must(method, path, body, refused_as_400=True)
         try:

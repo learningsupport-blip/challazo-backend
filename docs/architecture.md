@@ -18,7 +18,7 @@ Students enroll in a published hackathon round (solo or team), submit a demo (vi
 | Object storage | GCS (`EVALUATION_BUCKET_NAME`) |
 | Video AI | Vertex / Gemini (`google-genai`, multimodal `gs://` URI) |
 | Repo AI | External Cloud Run analyser (`GITHUB_AI_EVALUATION_URL`) |
-| Email | Brevo SMTP (OTP + leaderboard notify); optional Firestore `mail` |
+| Email | Brevo SMTP (leaderboard notify); optional Firestore `mail` |
 | Long jobs | Cloud Tasks → `POST /internal/jobs/evaluate-submission` (local: FastAPI `BackgroundTasks`) |
 | Timezone | Asia/Kolkata (IST) for dates, windows, and timestamps |
 
@@ -121,10 +121,10 @@ Startup (`lifespan`):
 
 | Router | Prefix | Audience |
 |--------|--------|----------|
-| `auth` | `/auth` | Login, cookies, CSRF, register + email OTP + phone verify |
+| `auth` | `/auth` | Own profile (`/auth/me`) and CSRF token |
 | `admin` | `/admin` | Users, evaluator approve/list |
 | `access` | `/admin/access` | Super Admin roles, permissions, and staff logins |
-| `settings` | `/super-admin/settings` | Super Admin only: profile-password change, registration OTP toggles, deleting one hackathon and its submissions, and Reset Database. A wrong Profile Password is 400, so the login session stays. Admin and custom roles get 403. |
+| `settings` | `/super-admin/settings` | Super Admin only: profile-password change, registration email switches (forwarded to the auth service), deleting one hackathon and its submissions, and Reset Database. A wrong Profile Password is 400, so the login session stays. Admin and custom roles get 403. |
 | `hackathon` | `/hackathons` | CRUD, drafts, round publish, **catalog**, leaderboard |
 | `hackathon_registration` | `/hackathons` | Registration settings, student register, admin registrations list and CSV |
 | `teams` | `/hackathons` | Round enrollment, create/join team, join codes |
@@ -151,7 +151,6 @@ flowchart TB
   FB[FirebaseService]
   ST[GCS Client]
   US[UserService]
-  VS[VerificationService]
   HS[HackathonService]
   HD[HackathonDraftService]
   TS[TeamService]
@@ -168,13 +167,9 @@ flowchart TB
   PS[ProductService]
 
   US --> FB
-  VS --> FB
-  VS --> US
   TH --> FB
   UN --> FB
-  VS --> UN
   PS --> FB
-  VS --> PS
   ER --> FB
   EP --> FB
   MS --> FB
@@ -260,15 +255,17 @@ Pending evaluators may call `/auth/me`; other app routes return 403 until approv
 
 ### Sign-up
 
-Students and evaluators sign up on the auth service (`/auth-v2/register/*`, `/auth-v2/register/evaluator/complete`); students finish their first-login profile there too (`/auth-v2/student-profile/*`). The mirror writes `users/{id}` after register complete and student profile complete, and the pending evaluator after evaluator sign-up (see "Auth service" below). Like Super Admin-created staff, a user with `profile_completed: false` gets `403 PROFILE_INCOMPLETE` from `get_current_user` on every route except `/auth/me`, `/auth/csrf` and `/auth/profile/*`.
+Students and evaluators sign up on the auth service (`/auth-v2/register/*`, `/auth-v2/register/evaluator/complete`); students finish their first-login profile there too (`/auth-v2/student-profile/*`). The mirror writes `users/{id}` after register complete and student profile complete, and the pending evaluator after evaluator sign-up (see "Auth service" below). Like Super Admin-created staff, a user with `profile_completed: false` gets `403 PROFILE_INCOMPLETE` from `get_current_user` on every route except `/auth/me` and `/auth/csrf` (`/auth-v2/*` does not go through it).
 
 `scripts/migrate_signup_v2.py` puts existing students on a product: `college_type`
 NIAT → NIAT, Non NIAT → `--non-niat-product` (default NxtWave Academy), with
 `is_nxtwave_student` and `profile_completed` true. Dry run unless `--apply`.
 
-The email code switches and the "Verify your account" popup are in challazo-auth-service. This backend keeps no registration config: the Super Admin routes `GET` / `PUT /super-admin/settings/registration` and `POST /super-admin/settings/registration/release` forward to `GET` / `PUT /internal/settings/registration` and `POST /internal/settings/registration/release` (`X-Internal-Secret`; the release sends `released_by` = the Super Admin's email) and return the auth service's answer as `RegistrationStatusResponse`. `PUT` sends every role with `mobile_verification_enabled: false` (no mobile code; the auth service turns a missing flag on). A `400` from the auth service keeps its message; when it is down or refuses otherwise the answer is `502 AUTH_SERVICE_SYNC_FAILED` / `AUTH_SERVICE_UNAVAILABLE` or `504 AUTH_SERVICE_TIMEOUT`, and nothing is saved. There is no `GET /auth/registration-config`, `/auth/verification/*` or `verification_due` here any more. Application Access first login (`POST /auth/profile/start` then `/profile/complete`) reads the `application_access` email switch (evaluators: `evaluator`) from the auth service's public `GET /auth/registration-config`, and counts it as on when that can't be read; the mobile is saved as a plain field. Older Firestore fields (`app_settings/registration`, `verification_required` on users) are left in place and no longer read, except by `app/utils/copy_released_verification.py`, which copies the released, unverified emails to the auth service once.
+The email code switches and the "Verify your account" popup are in challazo-auth-service. This backend keeps no registration config: the Super Admin routes `GET` / `PUT /super-admin/settings/registration` and `POST /super-admin/settings/registration/release` forward to `GET` / `PUT /internal/settings/registration` and `POST /internal/settings/registration/release` (`X-Internal-Secret`; the release sends `released_by` = the Super Admin's email) and return the auth service's answer as `RegistrationStatusResponse`. `PUT` sends every role with `mobile_verification_enabled: false` (no mobile code; the auth service turns a missing flag on). A `400` from the auth service keeps its message; when it is down or refuses otherwise the answer is `502 AUTH_SERVICE_SYNC_FAILED` / `AUTH_SERVICE_UNAVAILABLE` or `504 AUTH_SERVICE_TIMEOUT`, and nothing is saved. There is no `GET /auth/registration-config`, `/auth/verification/*` or `verification_due` here any more. Older Firestore fields (`app_settings/registration`, `verification_required` on users) are left in place and no longer read, except by `app/utils/copy_released_verification.py`, which copies the released, unverified emails to the auth service once.
 
-Email codes (staff profile) use `verification_sessions`. OTP rate limits (Firestore `otp_rate_limits`): **5 sends/hour per email**, **2000/hour per IP** (campus NAT), 60s resend cooldown. Codes are hashed (SHA-256 + pepper).
+### Staff first-login profile
+
+Admin and custom-role staff with `profile_completed: false` do the email code, mobile and employee ID on the auth service (`/auth-v2/profile/start`, `/auth-v2/profile/complete`). The backend has no profile or email code routes and no `VerificationService`. `AuthMirrorService.ensure_user` (run by `get_current_user`) reads `GET /internal/users/{id}` on each request while the Firestore doc is still incomplete, and once the auth service says `profile_completed: true` copies `employee_id`, `mobile_no` (+91), `email_verified`, `phone_verified` and `profile_completed: true` into `users/{id}` once. A completed Firestore doc is never overwritten; if the auth service can't be reached the Firestore doc is used as it is. Old `verification_sessions` and `otp_rate_limits` docs are no longer written (Reset Database still clears them).
 
 ### Passwords
 
@@ -276,9 +273,9 @@ Change password and forgot password are on the auth service (`/auth-v2/change-pa
 
 ### Auth service
 
-challazo-auth-service is the only login. The SPA signs students and staff up and in through `/auth-v2/{path}`, which `routes/auth_v2.py` forwards to `AUTH_SERVICE_URL/auth/{path}` (`/auth-v2/profile/*` is refused with `404 NOT_FOUND`: the staff profile is this backend's `/auth/profile/*`). The refresh cookie is re-issued under `Path=/` (the deployed SPA calls the backend through `/api/*`, so a narrower path would never be sent back; logout also clears the old `Path=/auth-v2` cookie); a forwarded `access_token` also sets the normal `access_token` and `csrf_token` cookies. After login, register complete and student profile complete the user is mirrored to `users/{id}`. Evaluator sign-up has no token: the pending evaluator is mirrored from the answer's `user_id` (`502 EVALUATOR_NOT_SAVED` if that fails; a retry's `409 EMAIL_TAKEN` is a success when the email is a pending evaluator in Firestore, or one found with `GET /internal/users/by-email`, which is then mirrored). Products, universities and batches stay owned here; `ProductService` and `UniversityService` send each change to the auth service `/internal/catalog/*` (best effort), and `POST /admin/auth-service/sync-catalog` sends the full lists. Deleting a student, an evaluator or a staff user calls `DELETE /internal/users/{id}` first with the Firestore id (`404 USER_NOT_FOUND` = not there, go on); if that fails, Firestore is left untouched and the route answers with the error (see the README).
+challazo-auth-service is the only login. The SPA signs students and staff up and in through `/auth-v2/{path}`, which `routes/auth_v2.py` forwards to `AUTH_SERVICE_URL/auth/{path}` (the staff first-login profile included). The refresh cookie is re-issued under `Path=/` (the deployed SPA calls the backend through `/api/*`, so a narrower path would never be sent back; logout also clears the old `Path=/auth-v2` cookie); a forwarded `access_token` also sets the normal `access_token` and `csrf_token` cookies. After login, register complete and student profile complete the user is mirrored to `users/{id}`. Evaluator sign-up has no token: the pending evaluator is mirrored from the answer's `user_id` (`502 EVALUATOR_NOT_SAVED` if that fails; a retry's `409 EMAIL_TAKEN` is a success when the email is a pending evaluator in Firestore, or one found with `GET /internal/users/by-email`, which is then mirrored). Products, universities and batches stay owned here; `ProductService` and `UniversityService` send each change to the auth service `/internal/catalog/*` (best effort), and `POST /admin/auth-service/sync-catalog` sends the full lists. Deleting a student, an evaluator or a staff user calls `DELETE /internal/users/{id}` first with the Firestore id (`404 USER_NOT_FOUND` = not there, go on); if that fails, Firestore is left untouched and the route answers with the error (see the README).
 
-Staff and roles are owned here too. `AccessService` and `UserService` write Firestore, then call the auth service's internal API through `AuthServiceClient`: role create/update/rename/delete, staff name or role changes and an Admin's name change are best effort (`push_role`, `rename_role`, `remove_role`, `try_update_user`: logged on failure). Approving an evaluator (`PATCH /internal/users/{id}`, before Firestore), creating a staff user (`POST /internal/users`, with the password and no `legacy_uid`, before Firestore; `users/{id}` uses the id it returns), deleting a staff user or an evaluator (`DELETE /internal/users/{id}`, before Firestore) and the staff first-login profile (`PATCH /internal/users/{id}`, before Firestore) must go through: they raise `AuthServiceCallError` (502/504) and nothing changes. A user the auth service doesn't have (`404 USER_NOT_FOUND`) is skipped. `POST /admin/auth-service/sync-roles` sends every custom role to `POST /internal/roles/sync`; the user migration script sends the catalog, then the roles, then the users.
+Staff and roles are owned here too. `AccessService` and `UserService` write Firestore, then call the auth service's internal API through `AuthServiceClient`: role create/update/rename/delete, staff name or role changes and an Admin's name change are best effort (`push_role`, `rename_role`, `remove_role`, `try_update_user`: logged on failure). Approving an evaluator (`PATCH /internal/users/{id}`, before Firestore), creating a staff user (`POST /internal/users`, with the password and no `legacy_uid`, before Firestore; `users/{id}` uses the id it returns), and deleting a staff user or an evaluator (`DELETE /internal/users/{id}`, before Firestore) must go through: they raise `AuthServiceCallError` (502/504) and nothing changes. A user the auth service doesn't have (`404 USER_NOT_FOUND`) is skipped. `POST /admin/auth-service/sync-roles` sends every custom role to `POST /internal/roles/sync`; the user migration script sends the catalog, then the roles, then the users.
 
 ---
 
@@ -293,8 +290,8 @@ Staff and roles are owned here too. `AccessService` and `UserService` write Fire
 
 `DELETE /admin/access/users/{id}` removes an Admin or custom-role login from the auth service, then Firestore. A Super Admin account cannot be deleted.
 | `application_logs` | generated id | Signed-in actions for Super Admin Application Logs. Each row has the user, operation, status, duration, and an IST `created_at`. Rows older than 7 days are removed. `GET /admin/access/logs` pages that window with search and filters. |
-| `verification_sessions` | session id | Registration or password-reset OTP/phone state |
-| `otp_rate_limits` | `email:…` / `ip:…` | Sliding-window OTP counters |
+| `verification_sessions` | session id | Old staff profile email codes (no longer written) |
+| `otp_rate_limits` | `email:…` / `ip:…` | Old email code send counters (no longer written) |
 | `hackathons` | hackathon id | Timeline rounds, themes, export sheet ids, `hackathon_url` and `documents_url` (optional links, `null` on older docs) |
 | `hackathon_drafts` | draft id | Admin wizard drafts before publish |
 | `hackathon_enrollments` | `{hackathonId}_{roundIndex}_{userId}` | One enrollment per user per round |
@@ -503,7 +500,7 @@ GitHub AI currently runs as an in-process background task on the evaluate-github
 | GCS | Videos, banners, signed URLs | `EVALUATION_BUCKET_NAME` |
 | Gemini | Checklist, video scores, GitHub context | `GEMINI_MODEL`, `GOOGLE_CLOUD_LOCATION`, `GEMINI_ENTERPRISE` |
 | GitHub analyser | Repo score | `GITHUB_AI_EVALUATION_URL` |
-| Brevo SMTP | OTP + leaderboard email | `EMAIL_PROVIDER=smtp`, `SMTP_*` |
+| Brevo SMTP | Leaderboard email | `EMAIL_PROVIDER=smtp`, `SMTP_*` |
 | Cloud Tasks | Durable video jobs | `CLOUD_TASKS_*`, `INTERNAL_JOB_SECRET` |
 
 ---
@@ -517,7 +514,7 @@ GitHub AI currently runs as an in-process background task on the evaluate-github
 
 CORS: explicit `ALLOWED_ORIGINS`, `allow_credentials=True`. Cross-origin production (`COOKIE_SAMESITE=none`) requires HTTPS and CSRF via login JSON or `GET /auth/csrf`.
 
-Cloud Run: **1 GiB / 1 CPU / 3600s timeout**, `--allow-unauthenticated` (auth is application-level). Scale and concurrency are ops concerns (campus OTP bursts: raise `--max-instances` / `--concurrency` rather than tightening per-IP OTP).
+Cloud Run: **1 GiB / 1 CPU / 3600s timeout**, `--allow-unauthenticated` (auth is application-level). Scale and concurrency are ops concerns.
 
 ---
 
@@ -559,7 +556,6 @@ app/
 │   ├── github_ai_evaluation_service.py
 │   ├── leaderboard_service.py
 │   ├── team_service.py
-│   ├── verification_service.py
 │   ├── email_service.py
 │   └── …
 └── utils/                  # IST, GCS, OTP, seeder, CORS, cookies
@@ -577,7 +573,7 @@ Dockerfile
 
 - The old prototype paths `/upload-video`, `/analyze-video`, and `evaluation_sessions` are **not** the product. Live evaluation is **hackathon submissions**.
 - `CLAUDE.md` may still describe that prototype; prefer this document and `app/main.py`.
-- No in-app notification inbox — email is OTP and leaderboard publish.
+- No in-app notification inbox — email is only the leaderboard publish.
 - In-process `BackgroundTasks` (local video AI, GitHub AI) are lost on Cloud Run instance restart.
 
 For endpoint-level frontend contracts, see the README “Frontend handoff” sections (rounds/teams, GitHub AI, leaderboard, drafts, export, CSRF).

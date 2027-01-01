@@ -261,9 +261,62 @@ class AuthServiceClient:
         """``DELETE /internal/roles/{id}``. Never raises; a 404 is fine."""
         self._try("DELETE", f"/internal/roles/{role_id}", None)
 
-    def push_registration_settings(self, settings: dict[str, dict[str, bool]]) -> None:
-        """``PUT /internal/settings/registration``. Raises AuthServiceCallError on failure."""
-        self._must("PUT", "/internal/settings/registration", settings)
+    # ----- registration settings -------------------------------------------
+    # The auth service owns the email code switches and the "verify your
+    # account" release. Super Admin reaches them through these calls; a 400
+    # from the auth service is passed on as a 400 with its message.
+
+    def registration_settings(self) -> dict[str, Any]:
+        """``GET /internal/settings/registration``."""
+        return self._must_json("GET", "/internal/settings/registration", None)
+
+    def save_registration_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """``PUT /internal/settings/registration``."""
+        return self._must_json("PUT", "/internal/settings/registration", settings)
+
+    def release_verification(self, batch_size: int, released_by: str) -> dict[str, Any]:
+        """``POST /internal/settings/registration/release``."""
+        body = {"batch_size": batch_size, "released_by": released_by}
+        return self._must_json("POST", "/internal/settings/registration/release", body)
+
+    def mark_verification_required(self, emails: list[str]) -> dict[str, Any]:
+        """``POST /internal/users/verification-required``; answers ``updated`` / ``not_found``."""
+        if len(emails) > USER_IMPORT_BATCH_SIZE:
+            raise ValueError(f"At most {USER_IMPORT_BATCH_SIZE} emails per request")
+        return self._must_json("POST", "/internal/users/verification-required", {"emails": emails})
+
+    def fetch_registration_config(self) -> dict[str, Any] | None:
+        """Public ``GET /auth/registration-config``. None (logged) when it can't be read."""
+        try:
+            response = self.session.get(
+                f"{auth_service_url()}/auth/registration-config",
+                timeout=INTERNAL_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Could not read the auth service registration config: %s", exc)
+            return None
+        if response.status_code >= 300:
+            logger.warning("Auth service registration config answered %s", response.status_code)
+            return None
+        try:
+            config = response.json()
+        except ValueError:
+            return None
+        return config if isinstance(config, dict) else None
+
+    def _must_json(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
+        response = self._must(method, path, body, refused_as_400=True)
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            raise AuthServiceCallError(
+                "The auth service sent an answer that could not be read",
+                code="AUTH_SERVICE_SYNC_FAILED",
+                status_code=502,
+            )
+        return result
 
     def sync_roles(self, roles: list[dict[str, Any]]) -> dict[str, Any]:
         """``POST /internal/roles/sync``. Raises InfrastructureError when the call fails."""
@@ -295,11 +348,19 @@ class AuthServiceClient:
         body: dict[str, Any] | None,
         *,
         missing_ok: bool = False,
+        refused_as_400: bool = False,
     ) -> requests.Response:
         response = self._internal_call(method, path, body)
         if response.status_code < 300:
             return response
         remote_code = _error_code(response)
+        if refused_as_400 and response.status_code == 400:
+            logger.info("%s %s: the auth service answered 400 %s", method, path, remote_code)
+            raise AuthServiceCallError(
+                _error_message(response) or "The auth service refused this change",
+                code=remote_code or "BAD_REQUEST",
+                status_code=400,
+            )
         if missing_ok and response.status_code == 404 and remote_code == "USER_NOT_FOUND":
             logger.info("%s %s: the auth service has no such user", method, path)
             return response

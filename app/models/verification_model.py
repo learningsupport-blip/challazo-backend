@@ -41,18 +41,6 @@ def validate_nxtwave_email(email: str) -> str:
     return normalized
 
 
-class AccountVerificationStartResponse(BaseModel):
-    """Email code session for a signed-in account asked to verify."""
-
-    session_id: str
-    email: str
-    email_required: bool = False
-
-
-class AccountVerificationCompleteRequest(BaseModel):
-    session_id: str = Field(..., min_length=8, max_length=80)
-
-
 class EmailSendOtpRequest(BaseModel):
     session_id: str = Field(..., min_length=8, max_length=80)
     email: EmailStr

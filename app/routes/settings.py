@@ -4,11 +4,9 @@ Super Admin Application Settings.
     GET  /super-admin/settings                         -> settings flags (sidebar page)
     GET  /super-admin/settings/evaluation-routing      -> video worker shares
     PUT  /super-admin/settings/evaluation-routing      -> save video worker shares
-    GET  /super-admin/settings/registration            -> OTP toggles and waiting counts
-    PUT  /super-admin/settings/registration            -> turn the email code on or off per role
+    GET  /super-admin/settings/registration            -> email switches and counts
+    PUT  /super-admin/settings/registration            -> save the email switches
     POST /super-admin/settings/registration/release    -> ask the next batch to verify
-    GET  /super-admin/settings/auth-service            -> auth service switch
-    PUT  /super-admin/settings/auth-service            -> turn the auth service on or off
     GET  /super-admin/settings/hackathons              -> hackathons that can be deleted
     GET  /super-admin/settings/hackathons/{id}         -> delete preview counts
     POST /super-admin/settings/hackathons/{id}/delete  -> delete one hackathon and its work
@@ -20,6 +18,8 @@ for Super Admin.
 """
 
 import logging
+from collections.abc import Callable
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -192,9 +192,12 @@ async def get_registration_config(
     super_admin: CurrentUser = Depends(get_super_admin_user),
     service: AppSettingsService = Depends(get_app_settings_service),
 ) -> RegistrationStatusResponse:
-    """Per-role email flags, plus who is waiting and who was already asked."""
+    """Per-role email switches and release counts, read from the auth service."""
     _ = super_admin
-    status_payload = await run_sync(service.registration_status)
+    status_payload = await _registration_call(
+        "Failed to load registration settings",
+        service.auth_service.registration_settings,
+    )
     return RegistrationStatusResponse(**status_payload)
 
 
@@ -205,31 +208,27 @@ async def update_registration_config(
     service: AppSettingsService = Depends(get_app_settings_service),
 ) -> RegistrationStatusResponse:
     """
-    Save email verification for students, evaluators, and Application Access.
+    Save email verification for students, evaluators, and Application Access
+    in the auth service. Nothing is kept here.
 
-    The switches go to the auth service first; if that fails nothing is saved
-    (502 AUTH_SERVICE_SYNC_FAILED / AUTH_SERVICE_UNAVAILABLE, 504
-    AUTH_SERVICE_TIMEOUT). Saving does not open the login popup. Call release
-    for that.
+    Every role is sent with ``mobile_verification_enabled: false``: there is no
+    mobile code, and the auth service turns a missing flag on. Saving does not
+    open the login popup. Call release for that.
     """
-    try:
-        saved = await run_sync(
-            service.set_registration_config,
-            student=request.student.model_dump(),
-            evaluator=request.evaluator.model_dump(),
-            application_access=request.application_access.model_dump(),
-            updated_by=super_admin.user_id,
+    _ = super_admin
+    switches = {
+        role: {**settings.model_dump(), "mobile_verification_enabled": False}
+        for role, settings in (
+            ("student", request.student),
+            ("evaluator", request.evaluator),
+            ("application_access", request.application_access),
         )
-    except AuthServiceCallError as exc:
-        raise http_exception_from_app_error(exc) from exc
-    except AppError:
-        raise
-    except Exception as exc:
-        logger.exception("Saving registration config failed")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to save registration settings",
-        ) from exc
+    }
+    saved = await _registration_call(
+        "Failed to save registration settings",
+        service.auth_service.save_registration_settings,
+        switches,
+    )
     return RegistrationStatusResponse(**saved)
 
 
@@ -241,27 +240,39 @@ async def release_registration_verification(
 ) -> RegistrationStatusResponse:
     """
     Ask the next batch of unverified students, evaluators, and Application Access
-    accounts to verify on login.
+    accounts to verify on login. The auth service keeps the list and the popup.
 
-    Does not send OTP email. The popup uses the existing verify buttons.
+    Does not send OTP email.
+    """
+    saved = await _registration_call(
+        "Failed to send verification",
+        service.auth_service.release_verification,
+        request.batch_size,
+        super_admin.email,
+    )
+    return RegistrationStatusResponse(**saved)
+
+
+async def _registration_call(failure: str, call: Callable[..., Any], *args: Any) -> Any:
+    """
+    Run one registration settings call on the auth service.
+
+    Its 400 keeps the auth service's message (e.g. "Turn email verification on
+    before sending it to users"). When it is down or refuses, the answer is
+    502 AUTH_SERVICE_SYNC_FAILED / AUTH_SERVICE_UNAVAILABLE or 504
+    AUTH_SERVICE_TIMEOUT, and nothing is saved.
     """
     try:
-        saved = await run_sync(
-            service.release_verification,
-            request.batch_size,
-            released_by=super_admin.user_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except AppError:
-        raise
+        return await run_sync(call, *args)
+    except AuthServiceCallError as exc:
+        if exc.status_code == status.HTTP_400_BAD_REQUEST:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise http_exception_from_app_error(exc) from exc
     except Exception as exc:
-        logger.exception("Releasing registration verification failed")
+        logger.exception(failure)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to send verification",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=failure
         ) from exc
-    return RegistrationStatusResponse(**saved)
 
 
 @router.get("/hackathons", response_model=list[HackathonDeleteListItem])

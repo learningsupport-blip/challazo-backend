@@ -1,6 +1,6 @@
 """
-Signed-in account routes: profile, staff first-login profile, account
-verification and email codes. Sign-up, login, logout and passwords are on
+Signed-in account routes: profile, staff first-login profile and email codes.
+Sign-up, login, logout, passwords and the "verify your account" popup are on
 challazo-auth-service (``/auth-v2/*``).
 """
 
@@ -13,23 +13,18 @@ from app.middleware.auth_middleware import get_current_user
 from app.exceptions import AppError, http_exception_from_app_error
 from app.dependencies import (
     get_access_service,
-    get_app_settings_service,
     get_user_service,
     get_verification_service,
 )
 from app.services.access_service import AccessService
 from app.services.auth_service_client import AuthServiceCallError
-from app.models.settings_model import PublicRegistrationConfigResponse
 from app.models.user_model import (
     CurrentUser,
     CsrfTokenResponse,
     ProfileUpdateRequest,
     UserResponse,
-    VerificationDue,
 )
 from app.models.verification_model import (
-    AccountVerificationCompleteRequest,
-    AccountVerificationStartResponse,
     EmailSendOtpRequest,
     EmailVerifyOtpRequest,
     StaffProfileCompleteRequest,
@@ -38,7 +33,6 @@ from app.models.verification_model import (
     StaffProfileStartResponse,
     VerificationOkResponse,
 )
-from app.services.app_settings_service import AppSettingsService, verification_due_for
 from app.services.user_service import UserService
 from app.services.verification_service import VerificationService
 from app.utils.async_io import run_sync
@@ -97,55 +91,6 @@ async def complete_staff_profile(
     return StaffProfileCompleteResponse(**completed)
 
 
-@router.get("/registration-config", response_model=PublicRegistrationConfigResponse)
-async def registration_config(
-    service: AppSettingsService = Depends(get_app_settings_service),
-) -> PublicRegistrationConfigResponse:
-    """
-    Public flags for register and Application Access profile screens.
-
-    Read ``student``, ``evaluator``, or ``application_access``. When the email
-    flag is false, hide its Verify button. The top-level flag repeats the
-    student one.
-
-    Student sign-up always needs the email OTP: ``student.email_verification_enabled``
-    is always true here and ``student_signup_email_verification_required`` is true.
-    """
-    config = await run_sync(service.get_public_registration_config)
-    return PublicRegistrationConfigResponse(**config)
-
-
-@router.post("/verification/start", response_model=AccountVerificationStartResponse)
-async def start_account_verification(
-    current_user: CurrentUser = Depends(get_current_user),
-    verification: VerificationService = Depends(get_verification_service),
-) -> AccountVerificationStartResponse:
-    """
-    Start the email code for a signed-in account Super Admin has asked to verify.
-
-    Email code only; the mobile number is not verified.
-    """
-    started = await run_sync(verification.start_account_verification, current_user.user_id)
-    return AccountVerificationStartResponse(**started)
-
-
-@router.post("/verification/complete", response_model=UserResponse)
-async def finish_account_verification(
-    payload: AccountVerificationCompleteRequest,
-    current_user: CurrentUser = Depends(get_current_user),
-    verification: VerificationService = Depends(get_verification_service),
-    user_service: UserService = Depends(get_user_service),
-    access_service: AccessService = Depends(get_access_service),
-) -> UserResponse:
-    """Save verified channels and clear the login popup for this account."""
-    user_data = await run_sync(
-        verification.finish_account_verification,
-        current_user.user_id,
-        payload.session_id,
-    )
-    return _profile_response(current_user.user_id, user_data, user_service, access_service)
-
-
 @router.post("/email/send-otp", response_model=VerificationOkResponse, status_code=200)
 async def send_email_otp(
     payload: EmailSendOtpRequest,
@@ -198,13 +143,7 @@ def _profile_response(
     profile.custom_role_id = user_data.get("custom_role_id")
     profile.custom_role_name = access_service.custom_role_name(user_data)
     profile.permissions = access_service.permissions_for(user_data)
-    profile.verification_due = _verification_due(user_data, user_service)
     return profile
-
-
-def _verification_due(user_data: dict, user_service: UserService) -> VerificationDue:
-    config = AppSettingsService(firebase=user_service.firebase).get_registration_config()
-    return VerificationDue(**verification_due_for(user_data or {}, config))
 
 
 def _client_ip(request: Request) -> str:

@@ -19,12 +19,6 @@ USER_ROLES: tuple[UserRole, ...] = ("super_admin", "admin", "evaluator", "studen
 NXTWAVE_EMAIL_DOMAIN = "@nxtwave.co.in"
 
 
-class VerificationDue(BaseModel):
-    """What a signed-in account must still verify: the email only."""
-
-    email: bool = False
-
-
 class TeamMember(BaseModel):
     """A non-leader member on a student hackathon team."""
 
@@ -117,13 +111,6 @@ class UserResponse(BaseModel):
     )
     email_verified: Optional[bool] = None
     phone_verified: Optional[bool] = None
-    verification_due: VerificationDue = Field(
-        default_factory=VerificationDue,
-        description=(
-            "True for a channel only after Super Admin has released verification "
-            "for this account and that channel is still unverified."
-        ),
-    )
     created_at: OptionalISTDateTime = None
     updated_at: OptionalISTDateTime = None
 

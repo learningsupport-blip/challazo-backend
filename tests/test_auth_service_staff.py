@@ -81,6 +81,9 @@ class RecordingClient(AuthServiceClient):
     def remove_role(self, role_id):
         self.calls.append(("remove_role", role_id))
 
+    def fetch_registration_config(self):
+        return None
+
 
 def _down():
     return AuthServiceCallError("down", code="AUTH_SERVICE_UNAVAILABLE", status_code=502)
@@ -113,6 +116,8 @@ def _reply(status_code, code=None, body=None):
 
 def _session(reply):
     session = MagicMock()
+    # The public registration config can't be read: the email switch counts as on.
+    session.get.return_value = _reply(503)
     if isinstance(reply, Exception):
         session.request.side_effect = reply
     else:

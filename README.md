@@ -164,6 +164,20 @@ python scripts/migrate_users_to_auth_service.py users.json --apply --env-file .e
 
 After the import, the auth service's tokens carry `legacy_uid`, which this backend uses as the user id (see **Tokens** above), so migrated users keep all their data.
 
+### Copying the "verify your account" list
+
+A one-time copy for accounts the backend had already asked to verify. `app/utils/copy_released_verification.py` reads Firestore users with `verification_required: true` whose `email_verified` is not true, and sends their emails, 500 per request, to `POST /internal/users/verification-required` on the auth service. It only reads Firestore.
+
+```bash
+# Dry run: prints how many users and their emails, sends nothing
+python -m app.utils.copy_released_verification --env-file .env.development.local
+
+# Send them; prints the auth service's totals (updated, not_found)
+python -m app.utils.copy_released_verification --apply --env-file .env.development.local
+```
+
+`--apply` needs `AUTH_SERVICE_URL` and `AUTH_SERVICE_INTERNAL_SECRET`. Running it again sends the same emails again.
+
 ### Passwords
 
 Change password and forgot password are on the auth service: `/auth-v2/change-password` and `/auth-v2/forgot-password/*`. This backend keeps no passwords.

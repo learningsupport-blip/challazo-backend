@@ -12,11 +12,13 @@ import re
 from typing import Any
 
 from google.cloud import storage
+from pydantic import ValidationError
 
 from app.exceptions import BadRequestError, ConflictError
 from app.models.resource_model import (
     OTHER_TOPIC,
     ResourceCreateRequest,
+    ResourceResponse,
     ResourceUpdateRequest,
 )
 from app.services.firebase import FirebaseService
@@ -163,7 +165,15 @@ class ResourceService:
     # ---- Super Admin ----
 
     def _ordered(self) -> list[dict[str, Any]]:
-        resources = self.firebase.get_collection(self.collection)
+        """Readable resources in order. A broken doc is skipped, not a failed page."""
+        resources = []
+        for item in self.firebase.get_collection(self.collection):
+            try:
+                ResourceResponse(**item)
+            except ValidationError as exc:
+                logger.warning("Skipping unreadable resource %s: %s", item.get("id"), exc)
+                continue
+            resources.append(item)
         resources.sort(key=lambda r: (int(r.get("order") or 0), str(r.get("created_at") or "")))
         return resources
 
@@ -261,8 +271,8 @@ class ResourceService:
         return True
 
     def reorder_resources(self, ids: list[str], updated_by: str) -> list[dict[str, Any]]:
-        """``ids`` must name every resource exactly once."""
-        current = {str(item.get("id")) for item in self.firebase.get_collection(self.collection)}
+        """``ids`` must name every readable resource exactly once."""
+        current = {str(item.get("id")) for item in self._ordered()}
         if len(ids) != len(set(ids)) or set(ids) != current:
             raise BadRequestError("Send every resource id exactly once.")
         now = now_ist_iso()

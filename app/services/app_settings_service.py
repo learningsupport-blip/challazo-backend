@@ -53,6 +53,8 @@ WIPEABLE_COLLECTIONS: tuple[str, ...] = (
     "universities",
     "batches",
     "evaluation_requirements",
+    "resources",
+    "resource_progress",
     "ai_evaluation_metric_scoring",
     "ai_evaluation_prompts",
     # Legacy singular name (if an older deploy ever wrote here).

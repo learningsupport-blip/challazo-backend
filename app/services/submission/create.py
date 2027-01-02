@@ -29,6 +29,7 @@ from app.utils.hackathon_round import (
     round_working_demo_video_required,
 )
 from app.services.submission.uniqueness import assert_within_submission_limit
+from app.utils.linkedin import LINKEDIN_POST_ERROR, is_linkedin_post_url
 from app.utils.video_upload import (
     MAX_MULTIPART_VIDEO_BYTES,
     MAX_VIDEO_UPLOAD_BYTES,
@@ -81,6 +82,7 @@ class CreateMixin:
 
         self._validate_configuration(require_bucket=video is not None or video_required)
         self._validate_round_index(hackathon, round_index)
+        self._validate_linkedin_answers(hackathon, round_index, field_answers)
         assert_within_submission_limit(
             self.firebase,
             student_id=student.user_id,
@@ -370,6 +372,7 @@ class CreateMixin:
 
         self._validate_configuration(require_bucket=has_video or video_required)
         self._validate_round_index(hackathon, round_index)
+        self._validate_linkedin_answers(hackathon, round_index, field_answers)
         assert_within_submission_limit(
             self.firebase,
             student_id=student.user_id,
@@ -518,6 +521,25 @@ class CreateMixin:
         timeline = hackathon.get("timeline") or []
         if round_index < 0 or round_index >= len(timeline):
             raise ValueError("Round not found for this hackathon")
+
+    def _validate_linkedin_answers(
+        self,
+        hackathon: dict[str, Any],
+        round_index: int,
+        field_answers: dict[str, str] | None,
+    ) -> None:
+        """A filled ``linkedin_url`` field of the round's requirement must be a post link."""
+        if not field_answers:
+            return
+        requirement = self.hackathon_service.round_evaluation_requirement(
+            hackathon, round_index, published_only=False
+        )
+        for field in (requirement or {}).get("fields") or []:
+            if not isinstance(field, dict) or field.get("field_type") != "linkedin_url":
+                continue
+            value = str(field_answers.get(str(field.get("key") or "")) or "").strip()
+            if value and not is_linkedin_post_url(value):
+                raise ValueError(LINKEDIN_POST_ERROR)
 
     @staticmethod
     def _round_title(hackathon: dict[str, Any], round_index: int) -> str:

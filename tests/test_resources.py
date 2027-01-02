@@ -1,4 +1,4 @@
-"""Resources: Super Admin management, the student list and progress."""
+"""Resources: Super Admin management, uploaded videos, the student list and progress."""
 
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -11,9 +11,7 @@ from app.services.activity_log_service import describe_operation
 from app.services.app_settings_service import WIPEABLE_COLLECTIONS
 from app.services.resource_service import ResourceService
 
-YT = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-DRIVE = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view"
-LINK_ERROR = "Enter a YouTube or Google Drive video link."
+BUCKET = "test-bucket"
 
 
 class FakeFirebase:
@@ -55,6 +53,45 @@ class FakeFirebase:
         return True
 
 
+class FakeBlob:
+    def __init__(self, storage, bucket, name):
+        self.storage = storage
+        self.key = (bucket, name)
+        self.size = None
+
+    def exists(self):
+        return self.key in self.storage.objects
+
+    def reload(self):
+        self.size = self.storage.objects[self.key]
+
+    def delete(self):
+        del self.storage.objects[self.key]
+
+    def generate_signed_url(self, version, expiration, method, content_type=None):
+        bucket, name = self.key
+        return f"https://storage.example/{bucket}/{name}?method={method}&sig=x"
+
+
+class FakeStorage:
+    """In-memory bucket: ``objects`` maps (bucket, name) to size."""
+
+    def __init__(self):
+        self.objects: dict[tuple[str, str], int] = {}
+
+    def bucket(self, bucket_name):
+        storage = self
+
+        class _Bucket:
+            def blob(self, name):
+                return FakeBlob(storage, bucket_name, name)
+
+        return _Bucket()
+
+    def put(self, object_name, size=5_000_000):
+        self.objects[(BUCKET, object_name)] = size
+
+
 def _user(role: str, user_id: str | None = None, university_id: str | None = None):
     return CurrentUser(
         user_id=user_id or f"{role}-1",
@@ -89,98 +126,222 @@ def _client(service: ResourceService, as_user: CurrentUser):
         app.dependency_overrides.clear()
 
 
-def _body(title: str, **extra):
-    return {"title": title, "video_url": YT, "topic": "problem_discovery", **extra}
-
-
 def _service() -> ResourceService:
-    return ResourceService(firebase=FakeFirebase())
+    return ResourceService(
+        firebase=FakeFirebase(), storage_client=FakeStorage(), bucket_name=BUCKET
+    )
 
 
-def test_create_list_edit_and_delete():
+def _upload(client, service, filename="lesson.mp4") -> str:
+    """Ask for an upload URL, 'PUT' the file, and return the video_path."""
+    plan = client.post(
+        "/admin/resources/upload-url",
+        json={"filename": filename, "content_type": "video/mp4", "size": 5_000_000},
+    ).json()
+    service.storage_client.put(plan["object_name"])
+    return plan["video_path"]
+
+
+def _body(title: str, video_path: str, **extra):
+    return {"title": title, "video_path": video_path, "topic": "problem_discovery", **extra}
+
+
+def _add(client, service, title: str, **extra) -> dict:
+    response = client.post("/admin/resources", json=_body(title, _upload(client, service), **extra))
+    assert response.status_code == 201, response.json()
+    return response.json()
+
+
+def test_upload_url_uses_demo_video_rules():
     service = _service()
     with _client(service, SUPER) as client:
-        first = client.post("/admin/resources", json=_body("  Find a problem  "))
-        second = client.post(
-            "/admin/resources",
-            json={
-                "title": "Pitch it",
-                "description": "Three minutes",
-                "video_url": DRIVE,
-                "topic": "pitching_storytelling",
-            },
+        good = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "Lesson 1.MOV", "content_type": "video/quicktime", "size": 1024},
         )
-        listed = client.get("/admin/resources")
-        first_id = first.json()["id"]
-        edited = client.patch(
-            f"/admin/resources/{first_id}",
-            json={"title": "Find a real problem", "video_url": DRIVE, "description": "Short"},
+        by_name = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "clip.webm", "content_type": "application/octet-stream", "size": 10},
         )
-        cleared = client.patch(f"/admin/resources/{first_id}", json={"description": ""})
-        deleted = client.delete(f"/admin/resources/{first_id}")
-        missing_edit = client.patch(f"/admin/resources/{first_id}", json={"title": "x"})
-        missing_delete = client.delete(f"/admin/resources/{first_id}")
-        after = client.get("/admin/resources")
+        wrong_type = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "notes.pdf", "content_type": "application/pdf", "size": 10},
+        )
+        too_big = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "a.mp4", "content_type": "video/mp4", "size": 501 * 1024 * 1024},
+        )
+        empty = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "a.mp4", "content_type": "video/mp4", "size": 0},
+        )
 
-    assert first.status_code == 201
-    created = first.json()
-    assert created["title"] == "Find a problem"
-    assert created["video_provider"] == "youtube"
-    assert created["video_id"] == "dQw4w9WgXcQ"
-    assert created["is_hidden"] is False
-    assert created["order"] == 1
-    assert created["created_by"] == "super_admin-1"
-    assert second.json()["order"] == 2
-    assert second.json()["video_provider"] == "drive"
-    assert [item["title"] for item in listed.json()] == ["Find a problem", "Pitch it"]
+    assert good.status_code == 200
+    plan = good.json()
+    assert plan["object_name"].startswith("resources/")
+    assert plan["object_name"].endswith("/video.mov")
+    assert plan["video_path"] == f"gs://{BUCKET}/{plan['object_name']}"
+    assert "method=PUT" in plan["upload_url"]
+    assert plan["required_headers"] == {"Content-Type": "video/quicktime"}
+    assert plan["max_upload_bytes"] == 500 * 1024 * 1024
+    assert by_name.json()["object_name"].endswith("/video.webm")
+    assert wrong_type.status_code == 400
+    assert "Unsupported video format" in wrong_type.json()["detail"]
+    assert too_big.status_code == 413
+    assert empty.status_code == 400
+
+
+def test_create_list_edit_and_delete_with_videos():
+    service = _service()
+    storage = service.storage_client
+    with _client(service, SUPER) as client:
+        first = _add(client, service, "  Find a problem  ")
+        second = _add(client, service, "Pitch it", description="Three minutes")
+        listed = client.get("/admin/resources").json()
+
+        old_object = first["video_path"].split(f"gs://{BUCKET}/", 1)[1]
+        new_path = _upload(client, service)
+        edited = client.patch(
+            f"/admin/resources/{first['id']}",
+            json={"title": "Find a real problem", "video_path": new_path, "description": "Short"},
+        )
+        cleared = client.patch(f"/admin/resources/{first['id']}", json={"description": ""})
+        deleted = client.delete(f"/admin/resources/{first['id']}")
+        missing_edit = client.patch(f"/admin/resources/{first['id']}", json={"title": "x"})
+        missing_delete = client.delete(f"/admin/resources/{first['id']}")
+        after = client.get("/admin/resources").json()
+
+    assert first["title"] == "Find a problem"
+    assert first["order"] == 1
+    assert first["is_hidden"] is False
+    assert first["created_by"] == "super_admin-1"
+    assert first["video_path"].startswith(f"gs://{BUCKET}/resources/")
+    assert "method=GET" in first["video_play_url"]
+    assert second["order"] == 2
+    assert [item["title"] for item in listed] == ["Find a problem", "Pitch it"]
+    assert all("method=GET" in item["video_play_url"] for item in listed)
 
     assert edited.status_code == 200
     assert edited.json()["title"] == "Find a real problem"
-    assert edited.json()["video_provider"] == "drive"
-    assert edited.json()["video_id"] == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
-    assert edited.json()["topic"] == "problem_discovery"
+    assert edited.json()["video_path"] == new_path
+    assert (BUCKET, old_object) not in storage.objects
     assert cleared.json()["description"] is None
 
+    new_object = new_path.split(f"gs://{BUCKET}/", 1)[1]
     assert deleted.json() == {"message": "Resource deleted successfully"}
+    assert (BUCKET, new_object) not in storage.objects
     assert missing_edit.status_code == 404
     assert missing_delete.status_code == 404
-    assert [item["title"] for item in after.json()] == ["Pitch it"]
+    assert [item["title"] for item in after] == ["Pitch it"]
 
 
-def test_wrong_link_and_topic_are_refused():
+def test_video_path_must_be_an_uploaded_resource_video():
     service = _service()
     with _client(service, SUPER) as client:
-        bad_link = client.post(
+        plan = client.post(
+            "/admin/resources/upload-url",
+            json={"filename": "a.mp4", "content_type": "video/mp4", "size": 100},
+        ).json()
+        not_uploaded = client.post("/admin/resources", json=_body("A", plan["video_path"]))
+        service.storage_client.put(plan["object_name"])
+        other_bucket = client.post(
             "/admin/resources",
-            json=_body("x", video_url="https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ"),
+            json=_body("A", f"gs://other-bucket/{plan['object_name']}"),
         )
-        created = client.post("/admin/resources", json=_body("ok")).json()
-        bad_edit = client.patch(
-            f"/admin/resources/{created['id']}", json={"video_url": "https://vimeo.com/1"}
+        service.storage_client.put("submissions/s1/sub1/video.mp4")
+        outside = client.post(
+            "/admin/resources", json=_body("A", f"gs://{BUCKET}/submissions/s1/sub1/video.mp4")
         )
-        bad_topic = client.post("/admin/resources", json=_body("x", topic="usp"))
-        too_long = client.post("/admin/resources", json=_body("x" * 151))
-        no_title = client.post("/admin/resources", json=_body("   "))
+        service.storage_client.put("resources/abc/notes.pdf")
+        not_video = client.post("/admin/resources", json=_body("A", "resources/abc/notes.pdf"))
+        by_object_name = client.post("/admin/resources", json=_body("A", plan["object_name"]))
+        reused = client.post("/admin/resources", json=_body("B", plan["video_path"]))
+        kept = client.patch(
+            f"/admin/resources/{by_object_name.json()['id']}",
+            json={"video_path": f"gs://{BUCKET}/resources/nope/video.mp4"},
+        )
+        same_again = client.patch(
+            f"/admin/resources/{by_object_name.json()['id']}",
+            json={"video_path": plan["video_path"]},
+        )
 
-    assert bad_link.status_code == 400
-    assert bad_link.json()["detail"] == LINK_ERROR
-    assert bad_edit.status_code == 400
-    assert bad_edit.json()["detail"] == LINK_ERROR
-    assert bad_topic.status_code == 422
-    assert too_long.status_code == 422
-    assert no_title.status_code == 422
+    assert not_uploaded.status_code == 400
+    assert "not been uploaded" in not_uploaded.json()["detail"]
+    assert other_bucket.status_code == 400
+    assert outside.status_code == 400
+    assert not_video.status_code == 400
+    assert by_object_name.status_code == 201
+    assert by_object_name.json()["video_path"] == plan["video_path"]
+    assert reused.status_code == 409
+    assert kept.status_code == 400
+    assert same_again.status_code == 200
+    assert (BUCKET, plan["object_name"]) in service.storage_client.objects
     assert len(service.list_resources()) == 1
+
+
+def test_other_topic_needs_a_custom_topic():
+    service = _service()
+    with _client(service, SUPER) as client:
+        path = _upload(client, service)
+        no_custom = client.post("/admin/resources", json=_body("A", path, topic="other"))
+        blank_custom = client.post(
+            "/admin/resources", json=_body("A", path, topic="other", custom_topic="   ")
+        )
+        fixed_with_custom = client.post(
+            "/admin/resources", json=_body("A", path, custom_topic="Teamwork")
+        )
+        too_long = client.post(
+            "/admin/resources", json=_body("A", path, topic="other", custom_topic="x" * 61)
+        )
+        unknown = client.post("/admin/resources", json=_body("A", path, topic="usp"))
+        created = client.post(
+            "/admin/resources", json=_body("A", path, topic="other", custom_topic=" Teamwork ")
+        )
+        resource_id = created.json()["id"]
+        renamed = client.patch(f"/admin/resources/{resource_id}", json={"custom_topic": "Design"})
+        emptied = client.patch(f"/admin/resources/{resource_id}", json={"custom_topic": ""})
+        to_fixed = client.patch(f"/admin/resources/{resource_id}", json={"topic": "demo"})
+        fixed = client.patch(f"/admin/resources/{resource_id}", json={"topic": "solution_ideation"})
+        custom_on_fixed = client.patch(
+            f"/admin/resources/{resource_id}", json={"custom_topic": "Teamwork"}
+        )
+        back_to_other = client.patch(f"/admin/resources/{resource_id}", json={"topic": "other"})
+        other_again = client.patch(
+            f"/admin/resources/{resource_id}", json={"topic": "other", "custom_topic": "Ops"}
+        )
+        topics = client.get("/admin/resources/topics").json()
+
+    assert no_custom.status_code == 400
+    assert blank_custom.status_code == 400
+    assert fixed_with_custom.status_code == 400
+    assert too_long.status_code == 422
+    assert unknown.status_code == 422
+    assert created.status_code == 201
+    assert created.json()["topic"] == "other"
+    assert created.json()["custom_topic"] == "Teamwork"
+    assert renamed.json()["custom_topic"] == "Design"
+    assert emptied.status_code == 400
+    assert to_fixed.status_code == 422
+    assert fixed.json()["topic"] == "solution_ideation"
+    assert fixed.json()["custom_topic"] is None
+    assert custom_on_fixed.status_code == 400
+    assert back_to_other.status_code == 400
+    assert other_again.json()["custom_topic"] == "Ops"
+
+    assert len(topics) == 10
+    assert topics[0] == {"key": "hackathon_fundamentals", "name": "Hackathon Fundamentals"}
+    assert topics[-1] == {"key": "other", "name": "Other"}
 
 
 def test_reorder_needs_every_id_once():
     service = _service()
     with _client(service, SUPER) as client:
-        ids = [client.post("/admin/resources", json=_body(t)).json()["id"] for t in "ABC"]
+        ids = [_add(client, service, t)["id"] for t in "ABC"]
         moved = client.put("/admin/resources/order", json={"ids": [ids[2], ids[0], ids[1]]})
         missing = client.put("/admin/resources/order", json={"ids": ids[:2]})
         repeated = client.put("/admin/resources/order", json={"ids": [ids[0], ids[0], ids[1]]})
         unknown = client.put("/admin/resources/order", json={"ids": [*ids[:2], "nope"]})
-        after_new = client.post("/admin/resources", json=_body("D")).json()
+        after_new = _add(client, service, "D")
 
     assert moved.status_code == 200
     assert [item["title"] for item in moved.json()] == ["C", "A", "B"]
@@ -191,21 +352,16 @@ def test_reorder_needs_every_id_once():
     assert [item["title"] for item in service.list_resources()] == ["C", "A", "B", "D"]
 
 
-def test_topics_list():
-    with _client(_service(), SUPER) as client:
-        topics = client.get("/admin/resources/topics").json()
-
-    assert len(topics) == 9
-    assert topics[0] == {"key": "hackathon_fundamentals", "name": "Hackathon Fundamentals"}
-    assert topics[-1]["key"] == "documentation_submission"
-
-
 def test_only_super_admin_can_manage():
     service = _service()
-    resource = service.create_resource(ResourceCreateRequest(**_body("A")), "super_admin-1")
+    service.storage_client.put("resources/r1/video.mp4")
+    resource = service.create_resource(
+        ResourceCreateRequest(**_body("A", "resources/r1/video.mp4")), "super_admin-1"
+    )
     calls = [
         ("get", "/admin/resources", None),
-        ("post", "/admin/resources", _body("B")),
+        ("post", "/admin/resources", _body("B", "resources/r1/video.mp4")),
+        ("post", "/admin/resources/upload-url", {"filename": "a.mp4", "size": 10}),
         ("patch", f"/admin/resources/{resource['id']}", {"is_hidden": True}),
         ("delete", f"/admin/resources/{resource['id']}", None),
         ("put", "/admin/resources/order", {"ids": [resource["id"]]}),
@@ -223,12 +379,13 @@ def test_only_super_admin_can_manage():
 
     assert service.get_resource(resource["id"])["is_hidden"] is False
     assert len(service.list_resources()) == 1
+    assert (BUCKET, "resources/r1/video.mp4") in service.storage_client.objects
 
 
-def test_student_list_hides_hidden_and_keeps_order():
+def test_student_list_hides_hidden_keeps_order_and_no_bucket_path():
     service = _service()
     with _client(service, SUPER) as client:
-        ids = [client.post("/admin/resources", json=_body(t)).json()["id"] for t in "ABC"]
+        ids = [_add(client, service, t)["id"] for t in "ABC"]
         client.patch(f"/admin/resources/{ids[1]}", json={"is_hidden": True})
         client.put("/admin/resources/order", json={"ids": [ids[2], ids[1], ids[0]]})
         admin_list = client.get("/admin/resources").json()
@@ -240,9 +397,13 @@ def test_student_list_hides_hidden_and_keeps_order():
 
     assert len(admin_list) == 3
     assert listed.status_code == 200
-    assert [item["title"] for item in listed.json()] == ["C", "A"]
-    assert {item["status"] for item in listed.json()} == {"not_started"}
-    assert "is_hidden" not in listed.json()[0]
+    items = listed.json()
+    assert [item["title"] for item in items] == ["C", "A"]
+    assert {item["status"] for item in items} == {"not_started"}
+    assert all("method=GET" in item["video_play_url"] for item in items)
+    assert "video_path" not in items[0]
+    assert "is_hidden" not in items[0]
+    assert "gs://" not in listed.text
     assert hidden.status_code == 404
     assert missing.status_code == 404
 
@@ -256,7 +417,7 @@ def test_student_list_hides_hidden_and_keeps_order():
 def test_student_routes_are_students_only():
     service = _service()
     with _client(service, SUPER) as client:
-        resource_id = client.post("/admin/resources", json=_body("A")).json()["id"]
+        resource_id = _add(client, service, "A")["id"]
         listed = client.get("/resources")
         progress = client.post(f"/resources/{resource_id}/progress", json={"status": "opened"})
 
@@ -267,8 +428,8 @@ def test_student_routes_are_students_only():
 def test_progress_opened_then_completed_and_never_undone():
     service = _service()
     with _client(service, SUPER) as client:
-        first = client.post("/admin/resources", json=_body("A")).json()["id"]
-        second = client.post("/admin/resources", json=_body("B")).json()["id"]
+        first = _add(client, service, "A")["id"]
+        second = _add(client, service, "B")["id"]
 
     with _client(service, STUDENT) as client:
         opened = client.post(f"/resources/{first}/progress", json={"status": "opened"})
@@ -300,8 +461,8 @@ def test_progress_opened_then_completed_and_never_undone():
 def test_progress_counts_with_university_filter():
     service = _service()
     with _client(service, SUPER) as client:
-        first = client.post("/admin/resources", json=_body("A")).json()["id"]
-        second = client.post("/admin/resources", json=_body("B")).json()["id"]
+        first = _add(client, service, "A")["id"]
+        second = _add(client, service, "B")["id"]
 
     students = [
         _user("student", "s1", "uni-a"),
@@ -335,6 +496,10 @@ def test_progress_counts_with_university_filter():
 
 def test_activity_log_labels():
     assert describe_operation("POST", "/admin/resources") == ("Resources", "Created a resource")
+    assert describe_operation("POST", "/admin/resources/upload-url") == (
+        "Resources",
+        "Started a resource video upload",
+    )
     assert describe_operation("PATCH", "/admin/resources/r1") == (
         "Resources",
         "Updated a resource",

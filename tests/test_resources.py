@@ -352,6 +352,34 @@ def test_reorder_needs_every_id_once():
     assert [item["title"] for item in service.list_resources()] == ["C", "A", "B", "D"]
 
 
+def test_broken_resource_doc_is_skipped(caplog):
+    service = _service()
+    with _client(service, SUPER) as client:
+        good = _add(client, service, "Good")
+    # An old doc from the link version: no video_path.
+    service.firebase.set_document(
+        "resources",
+        "old-link",
+        {"title": "Old", "video_url": "https://youtu.be/x", "topic": "problem_discovery"},
+    )
+
+    with caplog.at_level("WARNING", logger="app.services.resource_service"):
+        with _client(service, SUPER) as client:
+            admin_list = client.get("/admin/resources")
+            counts = client.get("/admin/resources/progress")
+            reordered = client.put("/admin/resources/order", json={"ids": [good["id"]]})
+        with _client(service, STUDENT) as client:
+            student_list = client.get("/resources")
+
+    for response in (admin_list, counts, reordered, student_list):
+        assert response.status_code == 200, response.json()
+    assert [item["id"] for item in admin_list.json()] == [good["id"]]
+    assert [item["id"] for item in student_list.json()] == [good["id"]]
+    assert [row["resource_id"] for row in counts.json()] == [good["id"]]
+    assert [item["id"] for item in reordered.json()] == [good["id"]]
+    assert "Skipping unreadable resource old-link" in caplog.text
+
+
 def test_only_super_admin_can_manage():
     service = _service()
     service.storage_client.put("resources/r1/video.mp4")

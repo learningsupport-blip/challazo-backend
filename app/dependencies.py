@@ -28,6 +28,7 @@ from app.services.hackathon_service import HackathonService
 from app.services.leaderboard_service import LeaderboardService
 from app.services.metric_scoring_service import MetricScoringService
 from app.services.product_service import ProductService
+from app.services.resource_service import ResourceService
 from app.services.submission_service import SubmissionService
 from app.services.hackathon_registration_service import HackathonRegistrationService
 from app.services.team_service import TeamService
@@ -55,6 +56,7 @@ class AppContainer:
     storage_client: storage.Client
     user_service: UserService
     theme_service: ThemeService
+    resource_service: ResourceService
     university_service: UniversityService
     evaluation_requirement_service: EvaluationRequirementService
     evaluation_prompt_service: EvaluationPromptService
@@ -84,6 +86,7 @@ def build_app_container() -> AppContainer:
 
     user_service = UserService(firebase=firebase)
     theme_service = ThemeService(firebase=firebase)
+    resource_service = ResourceService(firebase=firebase, storage_client=storage_client)
     university_service = UniversityService(firebase=firebase)
     evaluation_requirement_service = EvaluationRequirementService(firebase=firebase)
     evaluation_prompt_service = EvaluationPromptService(firebase=firebase)
@@ -144,6 +147,7 @@ def build_app_container() -> AppContainer:
         storage_client=storage_client,
         user_service=user_service,
         theme_service=theme_service,
+        resource_service=resource_service,
         university_service=university_service,
         evaluation_requirement_service=evaluation_requirement_service,
         evaluation_prompt_service=evaluation_prompt_service,
@@ -191,6 +195,10 @@ def get_user_service(request: Request) -> UserService:
 
 def get_theme_service(request: Request) -> ThemeService:
     return get_container(request).theme_service
+
+
+def get_resource_service(request: Request) -> ResourceService:
+    return get_container(request).resource_service
 
 
 def get_university_service(request: Request) -> UniversityService:

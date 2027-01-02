@@ -63,13 +63,17 @@ ASSIGNABLE_PERMISSION_KEYS: frozenset[str] = frozenset(
 # Profile password and Reset Database. Not assignable to Admin or custom roles.
 APPLICATION_SETTINGS = "application_settings"
 ROLE_MANAGEMENT = "role_management"
+# Resources videos. Super Admin only, like the two above.
+RESOURCES = "resources"
 ALL_PERMISSIONS: tuple[str, ...] = tuple(
-    [item["key"] for item in ASSIGNABLE_PERMISSIONS] + [APPLICATION_SETTINGS, ROLE_MANAGEMENT]
+    [item["key"] for item in ASSIGNABLE_PERMISSIONS]
+    + [APPLICATION_SETTINGS, ROLE_MANAGEMENT, RESOURCES]
 )
 
 # Longest-prefix wins. Used only on routes that already require an admin user.
 _PATH_PERMISSIONS: tuple[tuple[str, str], ...] = (
     ("/super-admin/settings", "application_settings"),
+    ("/admin/resources", "resources"),
     ("/admin/overview", "overview"),
     ("/admin/analysis", "analysis"),
     ("/admin/evaluators", "evaluator_management"),

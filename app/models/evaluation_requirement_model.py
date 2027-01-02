@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.models.string_utils import strip_optional, strip_required
 
 
-FieldType = Literal["text", "textarea", "url", "number", "date", "file", "other"]
+FieldType = Literal["text", "textarea", "url", "linkedin_url", "number", "date", "file", "other"]
 
 
 def _slugify(value: str) -> str:

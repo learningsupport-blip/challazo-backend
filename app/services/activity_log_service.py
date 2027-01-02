@@ -78,6 +78,7 @@ _OPERATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("DELETE", "/hackathons/", "Hackathons", "Deleted a hackathon"),
     ("GET", "/hackathons", "Hackathons", "Viewed hackathons"),
     ("PUT", "/admin/resources/order", "Resources", "Reordered resources"),
+    ("POST", "/admin/resources/upload-url", "Resources", "Started a resource video upload"),
     ("POST", "/admin/resources", "Resources", "Created a resource"),
     ("PATCH", "/admin/resources/", "Resources", "Updated a resource"),
     ("DELETE", "/admin/resources/", "Resources", "Deleted a resource"),

@@ -86,7 +86,7 @@ def build_app_container() -> AppContainer:
 
     user_service = UserService(firebase=firebase)
     theme_service = ThemeService(firebase=firebase)
-    resource_service = ResourceService(firebase=firebase)
+    resource_service = ResourceService(firebase=firebase, storage_client=storage_client)
     university_service = UniversityService(firebase=firebase)
     evaluation_requirement_service = EvaluationRequirementService(firebase=firebase)
     evaluation_prompt_service = EvaluationPromptService(firebase=firebase)

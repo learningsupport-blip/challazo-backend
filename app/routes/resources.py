@@ -1,9 +1,10 @@
 """
-Resources: hackathon-skill videos in the student sidebar.
+Resources: uploaded hackathon-skill videos in the student sidebar.
 
 Super Admin only:
+    POST   /admin/resources/upload-url      -> signed PUT URL for a new video
     GET    /admin/resources                 -> every resource, in order
-    POST   /admin/resources                 -> add one (goes to the end)
+    POST   /admin/resources                 -> add one with its video_path (goes to the end)
     PATCH  /admin/resources/{id}            -> edit, hide or show
     DELETE /admin/resources/{id}
     PUT    /admin/resources/order           -> body {"ids": [...]}
@@ -31,6 +32,8 @@ from app.models.resource_model import (
     ResourceResponse,
     ResourceTopicOption,
     ResourceUpdateRequest,
+    ResourceUploadRequest,
+    ResourceUploadResponse,
     StudentResourceResponse,
 )
 from app.models.user_model import CurrentUser
@@ -63,6 +66,19 @@ async def create_resource(
 ) -> ResourceResponse:
     resource = await run_sync(service.create_resource, request, created_by=admin.user_id)
     return ResourceResponse(**resource)
+
+
+@admin_router.post("/upload-url", response_model=ResourceUploadResponse)
+async def prepare_resource_upload(
+    request: ResourceUploadRequest,
+    _admin: CurrentUser = Depends(get_super_admin_user),
+    service: ResourceService = Depends(get_resource_service),
+) -> ResourceUploadResponse:
+    """PUT the file to upload_url, then send video_path to POST or PATCH."""
+    payload = await run_sync(
+        service.prepare_upload, request.filename, request.content_type, request.size
+    )
+    return ResourceUploadResponse(**payload)
 
 
 @admin_router.get("/topics", response_model=list[ResourceTopicOption])
